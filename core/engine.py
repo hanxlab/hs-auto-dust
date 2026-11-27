@@ -160,6 +160,17 @@ def resolve_layout_from_client_rect(cfg: AppConfig, client_rect: WindowRect) -> 
     slots = compute_card_slots(pos_tl, pos_br, rows=2, cols=4)
     grid_region = get_grid_region(pos_tl, pos_br, stage)
     class_bar_region = get_class_bar_region(pos_tl, pos_br, pos_class_bar, stage)
+    # "无法制作" banner only appears in the bottom-center action area of the card detail view
+    uc_left = max(client_rect.left, stage.left + int(round(0.22 * stage.width)))
+    uc_top = max(client_rect.top, stage.top + int(round(0.72 * stage.height)))
+    uc_right = min(client_rect.right, stage.left + int(round(0.72 * stage.width)))
+    uc_bottom = min(client_rect.bottom, stage.top + int(round(0.96 * stage.height)))
+    uncraftable_region = (
+        uc_left,
+        uc_top,
+        max(1, uc_right - uc_left),
+        max(1, uc_bottom - uc_top),
+    )
     return {
         "stage": stage,
         "pos_tl": pos_tl,
@@ -170,6 +181,7 @@ def resolve_layout_from_client_rect(cfg: AppConfig, client_rect: WindowRect) -> 
         "slots": slots,
         "grid_region": grid_region,
         "class_bar_region": class_bar_region,
+        "uncraftable_region": uncraftable_region,
     }
 
 
@@ -522,8 +534,16 @@ class AutoDustEngine:
                 watch_templates: list[tuple[str, np.ndarray, float | None]] = [
                     ("disenchant", disenchant_img, disenchant_scale)
                 ]
+                watch_options: dict[str, dict] = {}
                 if uncraftable_img is not None:
                     watch_templates.append(("uncraftable", uncraftable_img, uncraftable_scale))
+                    # 宁可漏检走超时跳过，绝不误杀可分解卡：限定底部按钮区 + 粗匹配过滤 + 全分辨率高阈值核验
+                    watch_options["uncraftable"] = {
+                        "confidence": max(cfg.confidence + 0.03, 0.78),
+                        "full_res_confidence": max(cfg.confidence + 0.08, 0.82),
+                        "region": layout["uncraftable_region"],
+                        "verify_full_res": True,
+                    }
 
                 hit_name, hit_pos, hit_score, hit_scale, _, best_scores = wait_for_any_image(
                     watch_templates,
@@ -531,6 +551,7 @@ class AutoDustEngine:
                     confidence=cfg.confidence,
                     stop_event=self._stop_event,
                     region=search_region,
+                    per_template_options=watch_options,
                 )
                 if self._stop_event.is_set():
                     break

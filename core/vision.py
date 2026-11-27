@@ -123,11 +123,11 @@ def grab_grayscale_array(region: tuple[int, int, int, int]) -> np.ndarray:
     return np.asarray(img, dtype=np.int16)
 
 
-def _grab_downscaled_gray(
+def _grab_gray_and_downscaled(
     region: tuple[int, int, int, int] | None = None,
     exclude_rect: tuple[int, int, int, int] | None = None,
-) -> tuple[np.ndarray, int, int, tuple[int, int]] | None:
-    """Capture region once, apply optional exclusion mask, and return downscaled grayscale image."""
+) -> tuple[np.ndarray, np.ndarray, int, int, tuple[int, int]] | None:
+    """Capture region once, apply optional exclusion mask, and return full-res & downscaled grayscale."""
     try:
         screenshot = grab_screen_region(region)
         screen_gray = np.asarray(screenshot.convert("L"), dtype=np.uint8).copy()
@@ -153,7 +153,52 @@ def _grab_downscaled_gray(
     small_w = max(1, int(round(sw * DOWNSCALE)))
     small_h = max(1, int(round(sh * DOWNSCALE)))
     screen_small = cv2.resize(screen_gray, (small_w, small_h), interpolation=cv2.INTER_AREA)
-    return screen_small, offset_x, offset_y, (sw, sh)
+    return screen_gray, screen_small, offset_x, offset_y, (sw, sh)
+
+
+def _grab_downscaled_gray(
+    region: tuple[int, int, int, int] | None = None,
+    exclude_rect: tuple[int, int, int, int] | None = None,
+) -> tuple[np.ndarray, int, int, tuple[int, int]] | None:
+    """Capture region once, apply optional exclusion mask, and return downscaled grayscale image."""
+    captured = _grab_gray_and_downscaled(region=region, exclude_rect=exclude_rect)
+    if captured is None:
+        return None
+    _screen_gray, screen_small, offset_x, offset_y, screen_size = captured
+    return screen_small, offset_x, offset_y, screen_size
+
+
+def _verify_match_full_res(
+    screen_gray: np.ndarray,
+    template_gray: np.ndarray,
+    center_pos: tuple[int, int],
+    scale: float,
+    offset_x: int,
+    offset_y: int,
+    pad: int = 16,
+) -> float:
+    """在全分辨率灰度图的命中位置局部窗口内二次匹配，过滤降采样小模板带来的文本横幅误识别。"""
+    sh, sw = screen_gray.shape[:2]
+    orig_h, orig_w = template_gray.shape[:2]
+    tw = max(1, int(round(orig_w * scale)))
+    th = max(1, int(round(orig_h * scale)))
+    if sh < th or sw < tw or tw < 12 or th < 12:
+        return 0.0
+
+    rel_cx = center_pos[0] - offset_x
+    rel_cy = center_pos[1] - offset_y
+    x0 = max(0, int(round(rel_cx - tw / 2.0)) - pad)
+    y0 = max(0, int(round(rel_cy - th / 2.0)) - pad)
+    x1 = min(sw, int(round(rel_cx + tw / 2.0)) + pad)
+    y1 = min(sh, int(round(rel_cy + th / 2.0)) + pad)
+    if (x1 - x0) < tw or (y1 - y0) < th:
+        return 0.0
+
+    roi = screen_gray[y0:y1, x0:x1]
+    tpl = cv2.resize(template_gray, (tw, th), interpolation=cv2.INTER_AREA)
+    res = cv2.matchTemplate(roi, tpl, cv2.TM_CCOEFF_NORMED)
+    _, max_val, _, _ = cv2.minMaxLoc(res)
+    return float(max_val)
 
 
 def _match_template_in_small_screen(
@@ -227,8 +272,15 @@ def wait_for_any_image(
     stop_event: threading.Event,
     region: tuple[int, int, int, int] | None = None,
     poll_interval: float = 0.04,
+    per_template_options: dict[str, dict] | None = None,
 ):
     """单次截屏同时轮询多个模板，按优先级返回首个命中的模板信息。
+
+    per_template_options 可按模板名单独覆盖:
+      - confidence: 单独的粗匹配阈值
+      - region: 仅在指定屏幕子区域 (left, top, width, height) 内搜索
+      - verify_full_res: 命中后在同一帧全分辨率图像上做局部二次核验
+      - full_res_confidence: 全分辨率核验阈值（默认同 confidence）
 
     返回: (hit_name, pos, hit_score, hit_scale, screen_size, best_scores)
     未命中时 hit_name 和 pos 均为 None，best_scores 记录各模板在等待期间的最高相似度。
@@ -236,21 +288,53 @@ def wait_for_any_image(
     deadline = time.monotonic() + timeout
     best_scores: dict[str, float] = {name: 0.0 for name, _, _ in templates}
     last_size = (0, 0)
+    opts_map = per_template_options or {}
     while not stop_event.is_set():
         remaining = deadline - time.monotonic()
-        captured = _grab_downscaled_gray(region=region)
+        captured = _grab_gray_and_downscaled(region=region)
         if captured is not None:
-            screen_small, offset_x, offset_y, screen_size = captured
+            screen_gray, screen_small, offset_x, offset_y, screen_size = captured
             last_size = screen_size
+            sh_s, sw_s = screen_small.shape[:2]
             for name, template_gray, cached_scale in templates:
+                opts = opts_map.get(name) or {}
+                tpl_conf = float(opts.get("confidence", confidence))
+                sub_region = opts.get("region")
+                target_small = screen_small
+                target_ox, target_oy = offset_x, offset_y
+                if sub_region is not None:
+                    sx, sy, sw_r, sh_r = sub_region
+                    rx0 = max(0, int(round((sx - offset_x) * DOWNSCALE)))
+                    ry0 = max(0, int(round((sy - offset_y) * DOWNSCALE)))
+                    rx1 = min(sw_s, int(round((sx + sw_r - offset_x) * DOWNSCALE)))
+                    ry1 = min(sh_s, int(round((sy + sh_r - offset_y) * DOWNSCALE)))
+                    if rx1 <= rx0 or ry1 <= ry0:
+                        continue
+                    target_small = screen_small[ry0:ry1, rx0:rx1]
+                    target_ox = offset_x + int(round(rx0 / DOWNSCALE))
+                    target_oy = offset_y + int(round(ry0 / DOWNSCALE))
+
                 pos, score, hit_scale = _match_template_in_small_screen(
-                    screen_small,
+                    target_small,
                     template_gray,
-                    confidence=confidence,
-                    offset_x=offset_x,
-                    offset_y=offset_y,
+                    confidence=tpl_conf,
+                    offset_x=target_ox,
+                    offset_y=target_oy,
                     cached_scale=cached_scale,
                 )
+                if pos is not None and opts.get("verify_full_res"):
+                    full_score = _verify_match_full_res(
+                        screen_gray,
+                        template_gray,
+                        pos,
+                        hit_scale,
+                        offset_x=offset_x,
+                        offset_y=offset_y,
+                    )
+                    full_conf = float(opts.get("full_res_confidence", tpl_conf))
+                    score = min(score, full_score)
+                    if full_score < full_conf:
+                        pos = None
                 if score > best_scores[name]:
                     best_scores[name] = score
                 if pos is not None:
