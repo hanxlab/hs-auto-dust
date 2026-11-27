@@ -733,6 +733,7 @@ class AutoDustEngine:
                 same_card_clicks = 0
                 card_expected_dust = 0
                 card_unknown_clicks = 0
+                combo_retries = 0
                 max_same_card_clicks = 15
                 skipped_by_confirm = False
                 stop_for_ignored_confirm = False
@@ -850,7 +851,9 @@ class AutoDustEngine:
                     # Move cursor away immediately so Hearthstone's bright software cursor
                     # does not cover the button or trigger hover highlights during detection.
                     pyautogui.moveTo(pos_blank[0], pos_blank[1], duration=0.015)
-                    settle_wait = random.uniform(0.42, 0.52) if confirmed else random.uniform(0.32, 0.40)
+                    # 二次确认弹窗关闭后，炉石需要更长时间完成遮罩淡出、碎裂动画与按钮解锁，
+                    # 否则紧接着连拆下一张时点击会被吞掉。
+                    settle_wait = random.uniform(0.78, 0.92) if confirmed else random.uniform(0.32, 0.40)
                     if self._interruptible_sleep(settle_wait):
                         break
 
@@ -866,7 +869,7 @@ class AutoDustEngine:
                             disenchant_pos, disenchant_img, disenchant_scale
                         )
                         if after_total is not None and after_total < expected_after:
-                            if self._interruptible_sleep(0.25):
+                            if self._interruptible_sleep(0.28):
                                 break
                             recheck_total = read_panel_total_dust(
                                 disenchant_pos, disenchant_img, disenchant_scale
@@ -877,8 +880,18 @@ class AutoDustEngine:
                             after_total is not None
                             and after_total <= cur_panel_total + same_card_clicks * card_dust
                         ):
+                            # 若按钮仍亮着，说明刚才那次连拆点击被动画/解锁冷却吞掉，补等后重试 1 次而非直接关弹窗
+                            retry_stats = get_button_visual_stats(
+                                disenchant_pos, disenchant_img, disenchant_scale
+                            )
+                            if combo_retries < 1 and _is_button_still_enabled(enabled_stats, retry_stats):
+                                combo_retries += 1
+                                if self._interruptible_sleep(0.35):
+                                    break
+                                continue
                             break
 
+                    combo_retries = 0
                     self._stats.disenchanted += 1
                     same_card_clicks += 1
                     if card_dust is not None:
@@ -905,6 +918,16 @@ class AutoDustEngine:
                     )
                     if not _is_button_still_enabled(enabled_stats, after_stats):
                         break
+
+                    # 若刚点过确认弹窗且还要连拆下一张，确认前一张尘数已结算再点下一张，避免动画期间点击被吞
+                    if confirmed and cur_panel_total is not None and card_dust is not None:
+                        expected_cur = cur_panel_total + same_card_clicks * card_dust
+                        settled_total = read_panel_total_dust(
+                            disenchant_pos, disenchant_img, disenchant_scale
+                        )
+                        if settled_total is not None and settled_total < expected_cur:
+                            if self._interruptible_sleep(0.35):
+                                break
 
                 # Immediate in-card reconciliation before closing detail view so the last card
                 # of a run is also verified without waiting for a subsequent card.
