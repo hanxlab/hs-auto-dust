@@ -346,7 +346,8 @@ def detect_gift_card_red_notice(
     """检测卡牌详情右侧羊皮纸说明框内是否包含免费赠送卡的红色警示文字。
 
     普通卡牌说明框内仅为深褐/黑灰色文字（红字占比 ~0%），而免费赠送卡说明框内有
-    两行醒目深红色提示文字（占说明框面积约 1.5%~2.5%，且水平跨度宽）。
+    两行醒目深红色提示文字，集中在羊皮纸中部的水平文字带内（全框占比约 1.0%+，
+    局部文字带占比约 4%~5%，背景几乎全为暖米色羊皮纸）。
     返回: (detected, red_ratio)
     """
     left, top, width, height = flavor_region
@@ -359,17 +360,57 @@ def detect_gift_card_red_notice(
     r = roi[:, :, 0].astype(np.int16)
     g = roi[:, :, 1].astype(np.int16)
     b = roi[:, :, 2].astype(np.int16)
-    # 羊皮纸上的深红细体提示文字：R 明显高于 G 和 B，且非高光白/黄
-    red_mask = (r - g >= 50) & (r - b >= 65) & (r >= 95) & (g <= 110)
+    # 羊皮纸上的深红提示文字（实测 R≈149~171, G≈28~110, B≈28~83），过滤暗红木纹/边框杂色
+    red_mask = (r - g >= 65) & (r - b >= 75) & (r >= 120) & (g <= 105) & (b <= 95)
     red_count = int(red_mask.sum())
-    ratio = red_count / float(roi.shape[0] * roi.shape[1])
-    if red_count < 80 or ratio < 0.0035:
+    roi_h, roi_w = roi.shape[:2]
+    ratio = red_count / float(roi_h * roi_w)
+    if red_count < 120 or ratio < 0.0075:
         return False, ratio
 
-    # 校验红字在水平方向有足够的文字行跨度，排除偶发小红点/图标干扰
-    xs = np.where(red_mask)[1]
-    span_x = int(xs.max() - xs.min()) if xs.size > 0 else 0
-    if span_x < int(roi.shape[1] * 0.25):
+    # 寻找红字最集中的水平文字带（约占 ROI 高度 22%），校验局部密度、水平跨度与羊皮纸背景
+    band_h = max(12, int(round(roi_h * 0.22)))
+    row_counts = red_mask.sum(axis=1)
+    if roi_h > band_h:
+        csum = np.concatenate(([0], np.cumsum(row_counts)))
+        window_sums = csum[band_h:] - csum[:-band_h]
+        best_y = int(np.argmax(window_sums))
+        band_red_count = int(window_sums[best_y])
+    else:
+        best_y = 0
+        band_h = roi_h
+        band_red_count = red_count
+
+    band_ratio = band_red_count / float(band_h * roi_w)
+    if band_ratio < 0.022:
+        return False, ratio
+
+    band_red = red_mask[best_y : best_y + band_h, :]
+    xs = np.where(band_red)[1]
+    if xs.size == 0:
+        return False, ratio
+    x0, x1 = int(xs.min()), int(xs.max())
+    if (x1 - x0) < int(roi_w * 0.30):
+        return False, ratio
+
+    # 校验红字所在水平包围盒的非红字背景是否为暖米色羊皮纸，排除暗色/红色UI边框误报
+    sub_red = band_red[:, x0 : x1 + 1]
+    non_red = ~sub_red
+    non_red_count = int(non_red.sum())
+    if non_red_count < 50:
+        return False, ratio
+    sub_r = r[best_y : best_y + band_h, x0 : x1 + 1]
+    sub_g = g[best_y : best_y + band_h, x0 : x1 + 1]
+    sub_b = b[best_y : best_y + band_h, x0 : x1 + 1]
+    parchment_mask = (
+        non_red
+        & (sub_r >= 130)
+        & (sub_g >= 100)
+        & (sub_b >= 55)
+        & (sub_r >= sub_g)
+        & (sub_g >= sub_b)
+    )
+    if int(parchment_mask.sum()) / float(non_red_count) < 0.40:
         return False, ratio
     return True, ratio
 

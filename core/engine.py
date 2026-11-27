@@ -337,6 +337,60 @@ class AutoDustEngine:
         except Exception:
             return None
 
+    def _wait_class_bar_bright(
+        self,
+        class_bar_region: tuple[int, int, int, int],
+        base_brightness: float,
+        timeout: float = 0.9,
+        drop_threshold: float = 10.0,
+    ) -> bool:
+        """轮询等待顶部职业栏亮度恢复，确认卡牌弹窗遮罩已完全淡出。"""
+        deadline = time.monotonic() + max(0.0, timeout)
+        while not self._stop_event.is_set():
+            cur_b = float(np.mean(grab_grayscale_array(class_bar_region)))
+            if cur_b >= base_brightness - drop_threshold:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            if self._interruptible_sleep(min(0.05, remaining)):
+                return False
+        return False
+
+    def _close_card_modal_safely(
+        self,
+        class_bar_region: tuple[int, int, int, int],
+        base_brightness: float,
+        *,
+        settle_after: float = 0.12,
+        drop_threshold: float = 10.0,
+    ) -> bool:
+        """安全关闭卡牌详情弹窗：仅在确认背景仍暗（弹窗未关闭）时按 ESC，并等待淡出完成，避免列表页误按 ESC 呼出游戏菜单。"""
+        cur_b = float(np.mean(grab_grayscale_array(class_bar_region)))
+        if cur_b >= base_brightness - drop_threshold:
+            return True
+
+        pyautogui.press("esc")
+        recovered = self._wait_class_bar_bright(
+            class_bar_region,
+            base_brightness,
+            timeout=1.0,
+            drop_threshold=drop_threshold,
+        )
+        if not recovered and not self._stop_event.is_set():
+            recheck_b = float(np.mean(grab_grayscale_array(class_bar_region)))
+            if recheck_b < base_brightness - drop_threshold:
+                pyautogui.press("esc")
+                recovered = self._wait_class_bar_bright(
+                    class_bar_region,
+                    base_brightness,
+                    timeout=0.9,
+                    drop_threshold=drop_threshold,
+                )
+        if settle_after > 0 and not self._stop_event.is_set():
+            self._interruptible_sleep(settle_after)
+        return recovered
+
     def _dismiss_confirm_dialog(
         self,
         *,
@@ -345,11 +399,8 @@ class AutoDustEngine:
         confidence: float,
         confirm_dialog_region: tuple[int, int, int, int],
     ) -> None:
-        """通过 ESC 关闭二次确认弹窗并校验消失（最多重试 2 次）。"""
+        """通过 ESC 关闭二次确认弹窗：按前确认弹窗仍在，按后轮询等待消失（最多尝试 2 次）。"""
         for _attempt in range(2):
-            pyautogui.press("esc")
-            if self._interruptible_sleep(0.22):
-                break
             still_pos, _, _, _ = find_image_center(
                 confirm_img,
                 confidence=confidence,
@@ -357,6 +408,25 @@ class AutoDustEngine:
                 cached_scale=confirm_scale,
             )
             if still_pos is None:
+                break
+            pyautogui.press("esc")
+            deadline = time.monotonic() + 0.6
+            dismissed = False
+            while not self._stop_event.is_set():
+                if self._interruptible_sleep(0.08):
+                    return
+                check_pos, _, _, _ = find_image_center(
+                    confirm_img,
+                    confidence=confidence,
+                    region=confirm_dialog_region,
+                    cached_scale=confirm_scale,
+                )
+                if check_pos is None:
+                    dismissed = True
+                    break
+                if time.monotonic() >= deadline:
+                    break
+            if dismissed:
                 break
 
     def _run_worker(self, cfg: AppConfig) -> None:
@@ -549,15 +619,15 @@ class AutoDustEngine:
                         initial_class_bar = current_class_bar
                     else:
                         init_brightness = float(np.mean(initial_class_bar))
-                        for _ in range(3):
-                            cur_brightness = float(np.mean(current_class_bar))
-                            if cur_brightness < init_brightness - 12.0:
-                                pyautogui.press("esc")
-                                if self._interruptible_sleep(0.5):
-                                    break
-                                current_class_bar = grab_grayscale_array(class_bar_region)
-                            else:
-                                break
+                        if float(np.mean(current_class_bar)) < init_brightness - 12.0:
+                            # 仅等待可能仍在进行的淡出动画，绝不在此处盲按 ESC，防止在列表页误呼出游戏菜单
+                            self._wait_class_bar_bright(
+                                class_bar_region,
+                                init_brightness,
+                                timeout=0.65,
+                                drop_threshold=12.0,
+                            )
+                            current_class_bar = grab_grayscale_array(class_bar_region)
                         if self._stop_event.is_set():
                             break
 
@@ -651,9 +721,11 @@ class AutoDustEngine:
                         "info",
                         f"[跳过] 第 {slot_idx + 1} 格无法分解（检测到「无法制作」，相似度 {hit_score:.2f}）",
                     )
-                    pyautogui.press("esc")
+                    self._close_card_modal_safely(
+                        class_bar_region, before_click_brightness, settle_after=0.10
+                    )
                     slot_idx += 1
-                    if self._interruptible_sleep(0.25):
+                    if self._stop_event.is_set():
                         break
                     continue
 
@@ -697,12 +769,12 @@ class AutoDustEngine:
                             debug_shots_saved += 1
                             self._log("warn", f"[调试] 已保存识别失败现场截图：{saved}")
 
-                    # 仅在确认背景变暗（确实打开了卡牌弹窗）时按 ESC，避免空槽误按 ESC 弹出游戏菜单
-                    after_click_brightness = float(np.mean(grab_grayscale_array(class_bar_region)))
-                    if after_click_brightness < before_click_brightness - 10.0:
-                        pyautogui.press("esc")
+                    # 仅在确认背景变暗（确实打开了卡牌弹窗）时按 ESC 并等待淡出，避免空槽误按 ESC 弹出游戏菜单
+                    self._close_card_modal_safely(
+                        class_bar_region, before_click_brightness, settle_after=0.12
+                    )
                     slot_idx += 1
-                    if self._interruptible_sleep(0.3):
+                    if self._stop_event.is_set():
                         break
                     continue
 
@@ -780,9 +852,11 @@ class AutoDustEngine:
                             "info",
                             f"[跳过] 第 {slot_idx + 1} 格为免费赠送卡（{gift_skip_reason}）",
                         )
-                        pyautogui.press("esc")
+                        self._close_card_modal_safely(
+                            class_bar_region, before_click_brightness, settle_after=0.10
+                        )
                         slot_idx += 1
-                        if self._interruptible_sleep(0.3):
+                        if self._stop_event.is_set():
                             break
                         continue
 
@@ -796,9 +870,11 @@ class AutoDustEngine:
                     )
                     if self._interruptible_sleep(0.45):
                         break
-                    pyautogui.press("esc")
+                    self._close_card_modal_safely(
+                        class_bar_region, before_click_brightness, settle_after=0.12
+                    )
                     slot_idx += 1
-                    if self._interruptible_sleep(0.35):
+                    if self._stop_event.is_set():
                         break
                     continue
 
@@ -1007,8 +1083,12 @@ class AutoDustEngine:
                                     break
                                 if not confirmed:
                                     confirm_failed = True
-                                    pyautogui.press("esc")
-                                    self._interruptible_sleep(0.25)
+                                    self._dismiss_confirm_dialog(
+                                        confirm_img=confirm_img,
+                                        confirm_scale=confirm_scale,
+                                        confidence=cfg.confidence,
+                                        confirm_dialog_region=confirm_dialog_region,
+                                    )
                                     self._stats.skipped += 1
                                     self._emit_stats()
                                     self._log(
@@ -1173,14 +1253,18 @@ class AutoDustEngine:
                 if stop_for_ignored_confirm or self._stop_event.is_set():
                     break
 
-                # Close card preview via ESC; advance slot_idx if skipped by confirm dialog
-                pyautogui.press("esc")
+                # Close card preview via ESC only if modal is still open; advance slot_idx if skipped by confirm dialog
+                self._close_card_modal_safely(
+                    class_bar_region,
+                    before_click_brightness,
+                    settle_after=0.18 if skipped_by_confirm else 0.0,
+                )
+                if self._stop_event.is_set():
+                    break
                 if skipped_by_confirm:
                     slot_idx += 1
-                    if self._interruptible_sleep(0.35):
-                        break
                 else:
-                    wait_sec = cfg.post_disenchant_delay + random.uniform(0.1, 0.35)
+                    wait_sec = max(0.25, cfg.post_disenchant_delay - 0.2) + random.uniform(0.05, 0.2)
                     if self._interruptible_sleep(wait_sec):
                         break
 
