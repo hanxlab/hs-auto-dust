@@ -208,11 +208,17 @@ def _match_template_in_small_screen(
     offset_x: int,
     offset_y: int,
     cached_scale: float | None = None,
+    extra_scales: list[float] | None = None,
 ) -> tuple[tuple[int, int] | None, float, float]:
     """Run multi-scale template matching on a pre-downscaled grayscale frame."""
     small_h, small_w = screen_small.shape[:2]
     orig_h, orig_w = template_gray.shape[:2]
-    scales_to_try = [cached_scale] if cached_scale is not None else MATCH_SCALES
+    if cached_scale is not None:
+        scales_to_try = [cached_scale]
+    elif extra_scales:
+        scales_to_try = list(extra_scales) + [s for s in MATCH_SCALES if s not in extra_scales]
+    else:
+        scales_to_try = MATCH_SCALES
 
     best_score = 0.0
     best_pos = None
@@ -248,6 +254,7 @@ def find_image_center(
     region: tuple[int, int, int, int] | None = None,
     cached_scale: float | None = None,
     exclude_rect: tuple[int, int, int, int] | None = None,
+    extra_scales: list[float] | None = None,
 ):
     """Find template center using multi-scale downsampled OpenCV template matching."""
     captured = _grab_downscaled_gray(region=region, exclude_rect=exclude_rect)
@@ -261,8 +268,43 @@ def find_image_center(
         offset_x=offset_x,
         offset_y=offset_y,
         cached_scale=cached_scale,
+        extra_scales=extra_scales,
     )
     return best_pos, best_score, best_scale, screen_size
+
+
+def detect_gift_card_red_notice(
+    flavor_region: tuple[int, int, int, int],
+) -> tuple[bool, float]:
+    """检测卡牌详情右侧羊皮纸说明框内是否包含免费赠送卡的红色警示文字。
+
+    普通卡牌说明框内仅为深褐/黑灰色文字（红字占比 ~0%），而免费赠送卡说明框内有
+    两行醒目深红色提示文字（占说明框面积约 1.5%~2.5%，且水平跨度宽）。
+    返回: (detected, red_ratio)
+    """
+    left, top, width, height = flavor_region
+    if width < 40 or height < 30:
+        return False, 0.0
+    roi = _capture_rgb_region(left, top, left + width, top + height)
+    if roi is None or roi.size == 0:
+        return False, 0.0
+
+    r = roi[:, :, 0].astype(np.int16)
+    g = roi[:, :, 1].astype(np.int16)
+    b = roi[:, :, 2].astype(np.int16)
+    # 羊皮纸上的深红细体提示文字：R 明显高于 G 和 B，且非高光白/黄
+    red_mask = (r - g >= 50) & (r - b >= 65) & (r >= 95) & (g <= 110)
+    red_count = int(red_mask.sum())
+    ratio = red_count / float(roi.shape[0] * roi.shape[1])
+    if red_count < 80 or ratio < 0.0035:
+        return False, ratio
+
+    # 校验红字在水平方向有足够的文字行跨度，排除偶发小红点/图标干扰
+    xs = np.where(red_mask)[1]
+    span_x = int(xs.max() - xs.min()) if xs.size > 0 else 0
+    if span_x < int(roi.shape[1] * 0.25):
+        return False, ratio
+    return True, ratio
 
 
 def wait_for_any_image(

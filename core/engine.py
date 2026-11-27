@@ -18,6 +18,7 @@ from core.paths import get_logs_dir, resolve_template_path
 from core.vision import (
     compute_card_slots,
     compute_class_bar_change,
+    detect_gift_card_red_notice,
     find_image_center,
     get_button_visual_stats,
     get_class_bar_region,
@@ -171,6 +172,17 @@ def resolve_layout_from_client_rect(cfg: AppConfig, client_rect: WindowRect) -> 
         max(1, uc_right - uc_left),
         max(1, uc_bottom - uc_top),
     )
+    # Right-side flavor parchment box in card detail view (where red gift-card notice appears)
+    fl_left = max(client_rect.left, stage.left + int(round(0.62 * stage.width)))
+    fl_top = max(client_rect.top, stage.top + int(round(0.28 * stage.height)))
+    fl_right = min(client_rect.right, stage.left + int(round(0.84 * stage.width)))
+    fl_bottom = min(client_rect.bottom, stage.top + int(round(0.56 * stage.height)))
+    flavor_box_region = (
+        fl_left,
+        fl_top,
+        max(1, fl_right - fl_left),
+        max(1, fl_bottom - fl_top),
+    )
     return {
         "stage": stage,
         "pos_tl": pos_tl,
@@ -182,6 +194,7 @@ def resolve_layout_from_client_rect(cfg: AppConfig, client_rect: WindowRect) -> 
         "grid_region": grid_region,
         "class_bar_region": class_bar_region,
         "uncraftable_region": uncraftable_region,
+        "flavor_box_region": flavor_box_region,
     }
 
 
@@ -642,32 +655,59 @@ class AutoDustEngine:
                 elif disenchant_scale is None:
                     disenchant_scale = best_scale
 
-                # Check free gift card notice protection
-                if gift_card_img is not None:
-                    gift_pos, gift_score, hit_gift_scale, _ = find_image_center(
-                        gift_card_img,
-                        confidence=cfg.confidence,
-                        region=search_region,
-                        cached_scale=gift_card_scale,
-                    )
-                    if gift_pos is not None:
-                        gift_card_scale = hit_gift_scale
+                # Read per-card +N dust value from the green bar below Disenchant button
+                card_dust = read_card_dust_value(
+                    disenchant_pos, disenchant_img, disenchant_scale
+                )
+
+                # Free gift card protection (3 independent safeguards: +1 dust, template match, red notice text)
+                if cfg.skip_plus_one_dust:
+                    gift_skip_reason: str | None = None
+
+                    if card_dust == 1:
+                        gift_skip_reason = "分解仅 +1 尘"
+
+                    if gift_skip_reason is None and gift_card_img is not None:
+                        stage_scale = round(layout["stage"].height / 1440.0, 3)
+                        gift_conf = min(cfg.confidence, 0.65)
+                        gift_pos, gift_score, hit_gift_scale, _ = find_image_center(
+                            gift_card_img,
+                            confidence=gift_conf,
+                            region=search_region,
+                            cached_scale=gift_card_scale,
+                            extra_scales=[stage_scale],
+                        )
+                        if gift_pos is None and gift_card_scale is not None:
+                            gift_pos, gift_score, hit_gift_scale, _ = find_image_center(
+                                gift_card_img,
+                                confidence=gift_conf,
+                                region=search_region,
+                                cached_scale=None,
+                                extra_scales=[stage_scale],
+                            )
+                        if gift_pos is not None:
+                            gift_card_scale = hit_gift_scale
+                            gift_skip_reason = f"模板匹配相似度 {gift_score:.2f}"
+
+                    if gift_skip_reason is None:
+                        red_hit, red_ratio = detect_gift_card_red_notice(
+                            layout["flavor_box_region"]
+                        )
+                        if red_hit:
+                            gift_skip_reason = f"检测到说明框红色赠送提示 ({red_ratio * 100:.2f}%)"
+
+                    if gift_skip_reason is not None:
                         self._stats.skipped += 1
                         self._emit_stats()
                         self._log(
                             "info",
-                            f"[跳过] 第 {slot_idx + 1} 格为免费赠送卡（相似度 {gift_score:.2f}）",
+                            f"[跳过] 第 {slot_idx + 1} 格为免费赠送卡（{gift_skip_reason}）",
                         )
                         reliable_click(pos_blank[0], pos_blank[1], button="left")
                         slot_idx += 1
                         if self._interruptible_sleep(0.3):
                             break
                         continue
-
-                # Read per-card +N dust value from the green bar below Disenchant button
-                card_dust = read_card_dust_value(
-                    disenchant_pos, disenchant_img, disenchant_scale
-                )
 
                 # Dry-run mode: hover on Disenchant button without clicking, then advance slot
                 if cfg.dry_run:
