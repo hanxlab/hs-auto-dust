@@ -11,10 +11,15 @@ from core.paths import get_config_path
 DEFAULT_REL_POSITIONS = {
     "rel_card_top_left": [0.2145, 0.338],
     "rel_card_bottom_right": [0.5875, 0.69],
-    "rel_blank": [0.132, 0.506],
+    # Placed on the far-left blank margin and above the mid-height prev-page arrow (x≈0.132, y≈0.506)
+    # so clicking blank on an empty slot never accidentally triggers "previous page" (even on 4:3).
+    "rel_blank": [0.07, 0.32],
     "rel_next_page": [0.6615, 0.506],
     "rel_class_bar": [0.155, 0.046],
 }
+
+# Previous default rel_blank overlapped with the left "previous page" arrow (<) on empty slots.
+_LEGACY_DEFAULT_REL_BLANK = (0.132, 0.506)
 
 SPEED_PRESETS = {
     "fast": {
@@ -220,6 +225,13 @@ def load_config(path: str | None = None) -> AppConfig:
         if key in valid_fields:
             default_val = getattr(cfg, key)
             setattr(cfg, key, _coerce_field_value(key, value, default_val))
+
+    # Migrate legacy default rel_blank that overlapped with the left "previous page" arrow
+    if (
+        abs(cfg.rel_blank[0] - _LEGACY_DEFAULT_REL_BLANK[0]) < 1e-6
+        and abs(cfg.rel_blank[1] - _LEGACY_DEFAULT_REL_BLANK[1]) < 1e-6
+    ):
+        cfg.rel_blank = list(DEFAULT_REL_POSITIONS["rel_blank"])
 
     # Backward compatibility: derive confirm_dialog_action from auto_confirm_dialog
     if "confirm_dialog_action" not in data:

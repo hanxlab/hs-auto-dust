@@ -7,7 +7,7 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Callable
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 APP_VERSION_TAG = f"v{APP_VERSION}"
 OFFICIAL_SITE_URL = "https://hs.sylen.top"
 OFFICIAL_CURRENT_API = f"{OFFICIAL_SITE_URL}/api/current"
