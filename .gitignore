@@ -4,6 +4,7 @@ __pycache__/
 venv/
 .env
 *.log
+logs/
 debug_*.png
 config.json
 custom_assets/

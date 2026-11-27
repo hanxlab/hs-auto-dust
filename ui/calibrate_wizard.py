@@ -18,34 +18,29 @@ from core.window import (
 STEPS = [
     (
         "rel_card_top_left",
-        "第 1 步 / 共 5 步：左上角第 1 张卡牌",
+        "第 1 步 / 共 4 步：左上角第 1 张卡牌",
         "把鼠标移到第一行最左边【第 1 张卡牌正中间】（不用点击），然后按 F9 保存。",
     ),
     (
         "rel_card_bottom_right",
-        "第 2 步 / 共 5 步：右下角第 8 张卡牌",
+        "第 2 步 / 共 4 步：右下角第 8 张卡牌",
         "把鼠标移到第二行最右边【第 8 张卡牌正中间】（不用点击），然后按 F9 保存。",
     ),
     (
-        "rel_blank",
-        "第 3 步 / 共 5 步：空白退出区域",
-        "右键点开任意一张卡，把鼠标移到最左侧或四周【没有按钮的空白暗色处】（注意避开左侧上一页箭头 <），然后按 F9 保存。",
-    ),
-    (
         "rel_next_page",
-        "第 4 步 / 共 5 步：右侧翻页箭头",
-        "点空白退回收藏列表，把鼠标移到卡牌书右侧的【下一页箭头 >】上，然后按 F9 保存。",
+        "第 3 步 / 共 4 步：右侧翻页箭头",
+        "把鼠标移到卡牌书右侧的【下一页箭头 >】上，然后按 F9 保存。",
     ),
     (
         "rel_class_bar",
-        "第 5 步 / 共 5 步：顶部职业图标栏",
+        "第 4 步 / 共 4 步：顶部职业图标栏",
         "把鼠标移到页面最上方那一排【职业图标栏】的任意一个图标中间，然后按 F9 保存。",
     ),
 ]
 
 
 class CalibrateWizard:
-    """Always-on-top visual 5-step coordinate calibration wizard saving relative coordinates."""
+    """Always-on-top visual 4-step coordinate calibration wizard saving relative coordinates."""
 
     def __init__(
         self,
@@ -67,7 +62,7 @@ class CalibrateWizard:
         self._f9_was_down = False
 
         self._win = tk.Toplevel(parent)
-        self._win.title("可视化 5 步校准向导")
+        self._win.title("可视化 4 步校准向导")
         dpi_scale = max(1.0, self._win.winfo_fpixels("1i") / 96.0)
         wiz_w = int(round(480 * dpi_scale))
         wiz_h = int(round(270 * dpi_scale))
@@ -214,7 +209,7 @@ class CalibrateWizard:
                 self._on_saved()
             messagebox.showinfo(
                 "校准完成",
-                "全部 5 个坐标已保存为窗口相对比例！\n\n后续拖动或缩放炉石窗口也无需重新校准。",
+                "全部 4 个坐标已保存为窗口相对比例！\n\n后续拖动或缩放炉石窗口也无需重新校准。",
                 parent=self._parent,
             )
             return

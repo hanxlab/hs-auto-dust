@@ -4,9 +4,10 @@ import time
 import tkinter as tk
 from typing import Callable
 
+import keyboard
 from PIL import Image, ImageEnhance, ImageGrab, ImageTk
 
-from core.window import get_virtual_screen_rect
+from core.window import focus_window, get_root_hwnd, get_virtual_screen_rect
 from ui.theme import ACCENT_GOLD, BG_MAIN, FG_TEXT, FONT_FAMILY
 
 
@@ -17,7 +18,7 @@ class ScreenSnipOverlay:
         self,
         parent: tk.Misc,
         prompt_text: str,
-        on_captured: Callable[[Image.Image], None],
+        on_captured: Callable[[Image.Image, tuple[int, int, int, int]], None],
         on_cancel: Callable[[], None] | None = None,
     ) -> None:
         self._parent = parent
@@ -80,13 +81,36 @@ class ScreenSnipOverlay:
         self._bright_tk: ImageTk.PhotoImage | None = None
         self._size_bg_id: int | None = None
         self._size_txt_id: int | None = None
+        self._closed = False
+        self._esc_poll_id: str | None = None
 
         self._canvas.bind("<ButtonPress-1>", self._on_press)
         self._canvas.bind("<B1-Motion>", self._on_drag)
         self._canvas.bind("<ButtonRelease-1>", self._on_release)
         self._canvas.bind("<Button-3>", lambda _e: self._cancel())
         self._win.bind("<Escape>", lambda _e: self._cancel())
+        self._canvas.bind("<Escape>", lambda _e: self._cancel())
+
+        # Ensure Win32 foreground focus so ESC is captured by the overlay instead of Hearthstone
+        self._win.update_idletasks()
+        try:
+            focus_window(get_root_hwnd(self._win.winfo_id()))
+        except Exception:
+            pass
         self._win.focus_force()
+        self._canvas.focus_set()
+        self._poll_escape()
+
+    def _poll_escape(self) -> None:
+        if self._closed or not self._win.winfo_exists():
+            return
+        try:
+            if keyboard.is_pressed("esc"):
+                self._cancel()
+                return
+        except Exception:
+            pass
+        self._esc_poll_id = self._win.after(40, self._poll_escape)
 
     def _on_press(self, event) -> None:
         self._start_x = int(event.x)
@@ -174,14 +198,26 @@ class ScreenSnipOverlay:
             return
 
         cropped = self._raw_img.crop((x0, y0, x1, y1)).copy()
+        screen_rect = (self._virt_left + x0, self._virt_top + y0, x1 - x0, y1 - y0)
         self._close()
-        self._on_captured(cropped)
+        self._on_captured(cropped, screen_rect)
 
     def _close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._esc_poll_id is not None:
+            try:
+                self._win.after_cancel(self._esc_poll_id)
+            except Exception:
+                pass
+            self._esc_poll_id = None
         if self._win.winfo_exists():
             self._win.destroy()
 
     def _cancel(self) -> None:
+        if self._closed:
+            return
         self._close()
         if self._on_cancel:
             self._on_cancel()

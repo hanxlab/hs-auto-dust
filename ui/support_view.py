@@ -8,6 +8,7 @@ from typing import Callable
 from PIL import Image, ImageTk
 
 from core.config import AppConfig
+from core.logs import format_duration as _format_duration
 from core.paths import get_qr_asset_path
 from core.version import APP_VERSION_TAG, GITHUB_REPO_URL
 from ui.theme import (
@@ -106,17 +107,6 @@ class _HoverTooltip:
             except Exception:
                 pass
             self._tip = None
-
-
-def _format_duration(seconds: float) -> str:
-    total = max(0, int(round(seconds)))
-    if total < 60:
-        return f"{total} 秒"
-    mins, secs = divmod(total, 60)
-    if mins < 60:
-        return f"{mins} 分 {secs:02d} 秒" if secs else f"{mins} 分钟"
-    hours, mins = divmod(mins, 60)
-    return f"{hours} 小时 {mins} 分"
 
 
 def _load_qr_photo(filename: str, size_px: int) -> ImageTk.PhotoImage | None:
@@ -536,14 +526,14 @@ class SummaryTabView(tk.Frame):
             grid = tk.Frame(self._history_table, bg=BG_INPUT)
             grid.pack(fill="x", anchor="nw")
             col_specs = (
-                ("时间", "w"),
-                ("分解", "center"),
-                ("获尘", "center"),
-                ("耗时", "center"),
-                ("原因", "w"),
+                ("时间", "w", 1),
+                ("分解", "center", 1),
+                ("获尘", "center", 1),
+                ("耗时", "center", 1),
+                ("原因", "w", 1),
             )
-            for col_idx, (title, anchor) in enumerate(col_specs):
-                grid.columnconfigure(col_idx, weight=1, uniform="hist_col")
+            for col_idx, (title, anchor, weight) in enumerate(col_specs):
+                grid.columnconfigure(col_idx, weight=weight, uniform="hist_col")
                 tk.Label(
                     grid,
                     text=title,
@@ -559,7 +549,7 @@ class SummaryTabView(tk.Frame):
             )
 
             table_w = self._history_scroller.winfo_width()
-            col_px = max(72, (table_w if table_w > 120 else 440) // len(col_specs) - 10)
+            col_px = max(68, (table_w if table_w > 120 else 440) // 5 - 10)
 
             for r_idx, item in enumerate(history, start=2):
                 ts = str(item.get("time", ""))[5:16] or "--"

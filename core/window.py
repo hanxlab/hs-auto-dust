@@ -116,6 +116,13 @@ user32.SystemParametersInfoW.restype = ctypes.wintypes.BOOL
 
 kernel32.OpenProcess.argtypes = [ctypes.wintypes.DWORD, ctypes.wintypes.BOOL, ctypes.wintypes.DWORD]
 kernel32.OpenProcess.restype = ctypes.wintypes.HANDLE
+kernel32.QueryFullProcessImageNameW.argtypes = [
+    ctypes.wintypes.HANDLE,
+    ctypes.wintypes.DWORD,
+    ctypes.wintypes.LPWSTR,
+    ctypes.POINTER(ctypes.wintypes.DWORD),
+]
+kernel32.QueryFullProcessImageNameW.restype = ctypes.wintypes.BOOL
 kernel32.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
 kernel32.CloseHandle.restype = ctypes.wintypes.BOOL
 kernel32.GetCurrentThreadId.argtypes = []
@@ -390,6 +397,34 @@ def get_foreground_window_info() -> tuple[int, str, WindowRect | None]:
     return int(hwnd), title, rect
 
 
+_HEARTHSTONE_PROCESS_NAMES = {"hearthstone.exe"}
+
+
+def _get_window_process_name(hwnd: int) -> str | None:
+    """获取窗口所属进程的可执行文件名（小写，例如 'hearthstone.exe'），无权限或失败返回 None。"""
+    if not hwnd:
+        return None
+    pid = ctypes.wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if not pid.value:
+        return None
+    h_proc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+    if not h_proc:
+        return None
+    try:
+        buf_len = ctypes.wintypes.DWORD(1024)
+        buf = ctypes.create_unicode_buffer(buf_len.value)
+        if not kernel32.QueryFullProcessImageNameW(h_proc, 0, buf, ctypes.byref(buf_len)):
+            return None
+        full_path = buf.value
+        if not full_path:
+            return None
+        sep_idx = max(full_path.rfind("\\"), full_path.rfind("/"))
+        return full_path[sep_idx + 1 :].lower()
+    finally:
+        kernel32.CloseHandle(h_proc)
+
+
 def _matches_keywords(title: str, keywords: list[str]) -> bool:
     if not title:
         return False
@@ -406,6 +441,17 @@ def _matches_keywords(title: str, keywords: list[str]) -> bool:
     return any(kw.lower() in title_lower for kw in keywords if kw.strip())
 
 
+def _is_hearthstone_window(hwnd: int, title: str, keywords: list[str]) -> bool:
+    """结合标题关键词与进程名判断是否为真正的炉石传说窗口，避免误匹配含 Hearthstone 字样的编辑器/浏览器/文件夹窗口。"""
+    if not _matches_keywords(title, keywords):
+        return False
+    proc_name = _get_window_process_name(hwnd)
+    if proc_name is not None:
+        return proc_name in _HEARTHSTONE_PROCESS_NAMES
+    # 若目标进程权限更高导致无法读取进程名，则回退为仅靠标题匹配
+    return True
+
+
 def find_hearthstone_window(
     keywords: list[str], exclude_hwnd: int | None = None
 ) -> tuple[int, str, WindowRect] | None:
@@ -419,7 +465,7 @@ def find_hearthstone_window(
         if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
             return True
         title = get_window_title(hwnd)
-        if _matches_keywords(title, keywords):
+        if _is_hearthstone_window(int(hwnd), title, keywords):
             rect = get_client_rect_screen(hwnd)
             if rect and rect.width >= 320 and rect.height >= 240:
                 found.append((int(hwnd), title, rect))
@@ -430,13 +476,52 @@ def find_hearthstone_window(
     return found[0] if found else None
 
 
+def find_hearthstone_window_handle(
+    keywords: list[str],
+    exclude_hwnd: int | None = None,
+    include_minimized: bool = True,
+) -> tuple[int, str, bool] | None:
+    """查找炉石传说顶层窗口句柄（优先正常可见窗口，可选包含已最小化窗口）。
+
+    返回 (hwnd, title, is_minimized)，未找到返回 None。
+    """
+    visible_match: list[tuple[int, str, bool]] = []
+    minimized_match: list[tuple[int, str, bool]] = []
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.wintypes.HWND, ctypes.wintypes.LPARAM)
+    def enum_cb(hwnd, _lparam):
+        if exclude_hwnd and int(hwnd) == int(exclude_hwnd):
+            return True
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        title = get_window_title(hwnd)
+        if not _is_hearthstone_window(int(hwnd), title, keywords):
+            return True
+        if user32.IsIconic(hwnd):
+            if include_minimized and not minimized_match:
+                minimized_match.append((int(hwnd), title, True))
+            return True
+        rect = get_client_rect_screen(hwnd)
+        if rect and rect.width >= 320 and rect.height >= 240:
+            visible_match.append((int(hwnd), title, False))
+            return False
+        return True
+
+    user32.EnumWindows(enum_cb, 0)
+    if visible_match:
+        return visible_match[0]
+    if minimized_match:
+        return minimized_match[0]
+    return None
+
+
 def is_hearthstone_active(
     keywords: list[str], exclude_hwnd: int | None = None
 ) -> tuple[bool, int, str, WindowRect | None]:
     hwnd, title, rect = get_foreground_window_info()
     if exclude_hwnd and hwnd == exclude_hwnd:
         return False, hwnd, title, rect
-    matched = _matches_keywords(title, keywords)
+    matched = _is_hearthstone_window(hwnd, title, keywords)
     return matched, hwnd, title, rect
 
 

@@ -273,6 +273,73 @@ def find_image_center(
     return best_pos, best_score, best_scale, screen_size
 
 
+def find_image_center_full_res(
+    template_gray: np.ndarray,
+    confidence: float,
+    region: tuple[int, int, int, int] | None = None,
+    cached_scale: float | None = None,
+    exclude_rect: tuple[int, int, int, int] | None = None,
+    extra_scales: list[float] | None = None,
+):
+    """在局部区域内执行全分辨率多尺度模板匹配，适用于细长中文提示文案（如卡组使用警告），避免降采样丢失字形细节。"""
+    captured = _grab_gray_and_downscaled(region=region, exclude_rect=exclude_rect)
+    if captured is None:
+        return None, 0.0, cached_scale, (0, 0)
+    screen_gray, _screen_small, offset_x, offset_y, screen_size = captured
+    sh, sw = screen_gray.shape[:2]
+    orig_h, orig_w = template_gray.shape[:2]
+
+    scales_to_try: list[float] = []
+    seen: set[float] = set()
+
+    def _add_scale(val: float | None) -> None:
+        if val is None or val <= 0.15 or val > 3.0:
+            return
+        r = round(float(val), 4)
+        if r not in seen:
+            seen.add(r)
+            scales_to_try.append(r)
+
+    if cached_scale is not None:
+        _add_scale(cached_scale)
+    else:
+        for base in extra_scales or []:
+            _add_scale(base)
+        for base in extra_scales or []:
+            if base and base > 0:
+                for mult in (0.95, 1.05, 0.90, 1.10, 0.85, 1.15):
+                    _add_scale(base * mult)
+        for s in MATCH_SCALES:
+            _add_scale(s)
+
+    best_score = 0.0
+    best_pos = None
+    best_scale = cached_scale if cached_scale is not None else 1.0
+
+    for scale in scales_to_try:
+        tw = max(1, int(round(orig_w * scale)))
+        th = max(1, int(round(orig_h * scale)))
+        if sh < th or sw < tw or tw < 12 or th < 8:
+            continue
+
+        tpl = cv2.resize(template_gray, (tw, th), interpolation=cv2.INTER_AREA)
+        res = cv2.matchTemplate(screen_gray, tpl, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, max_loc = cv2.minMaxLoc(res)
+        score = float(max_val)
+
+        if score > best_score:
+            best_score = score
+            best_scale = scale
+            if score >= confidence:
+                cx = offset_x + int(round(max_loc[0] + tw / 2.0))
+                cy = offset_y + int(round(max_loc[1] + th / 2.0))
+                best_pos = (cx, cy)
+                if cached_scale is not None or score >= max(confidence + 0.05, 0.80):
+                    return best_pos, best_score, best_scale, screen_size
+
+    return best_pos, best_score, best_scale, screen_size
+
+
 def detect_gift_card_red_notice(
     flavor_region: tuple[int, int, int, int],
 ) -> tuple[bool, float]:
@@ -565,16 +632,31 @@ def _capture_rgb_region(
         return None
 
 
-def read_card_dust_value(
-    disenchant_pos: tuple[int, int],
+def _resolve_disenchant_button_size(
     template_gray: np.ndarray,
     scale: float | None,
-) -> int | None:
-    """Read the +N dust value from the green bar directly below the Disenchant button."""
+    stage_height: int | None = None,
+) -> tuple[float, float]:
+    """返回分解按钮标准尺寸 (bw, bh)，避免用户紧裁剪 disenchant.png 导致尘数 OCR 偏移。"""
     s = float(scale or 1.0)
     orig_h, orig_w = template_gray.shape[:2]
     bw = orig_w * s
     bh = orig_h * s
+    if stage_height and stage_height > 0:
+        ref_scale = stage_height / 1440.0
+        bw = max(bw, 222.0 * ref_scale)
+        bh = max(bh, 120.0 * ref_scale)
+    return bw, bh
+
+
+def read_card_dust_value(
+    disenchant_pos: tuple[int, int],
+    template_gray: np.ndarray,
+    scale: float | None,
+    stage_height: int | None = None,
+) -> int | None:
+    """Read the +N dust value from the green bar directly below the Disenchant button."""
+    bw, bh = _resolve_disenchant_button_size(template_gray, scale, stage_height=stage_height)
     cx, cy = disenchant_pos
     roi = _capture_rgb_region(
         cx - 0.48 * bw,
@@ -594,12 +676,10 @@ def read_panel_total_dust(
     disenchant_pos: tuple[int, int],
     template_gray: np.ndarray,
     scale: float | None,
+    stage_height: int | None = None,
 ) -> int | None:
     """Read the user's current total dust shown at the bottom of the Disenchant panel."""
-    s = float(scale or 1.0)
-    orig_h, orig_w = template_gray.shape[:2]
-    bw = orig_w * s
-    bh = orig_h * s
+    bw, bh = _resolve_disenchant_button_size(template_gray, scale, stage_height=stage_height)
     cx, cy = disenchant_pos
     roi = _capture_rgb_region(
         cx + 0.05 * bw,

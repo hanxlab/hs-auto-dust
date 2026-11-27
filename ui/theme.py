@@ -30,7 +30,7 @@ FONT_FAMILY = "Microsoft YaHei UI"
 FONT_MONO = "Consolas"
 
 
-class _DarkScrollbar(tk.Canvas):
+class DarkScrollbar(tk.Canvas):
     """Minimal dark-themed thin vertical scrollbar with drag, click, and auto-hide."""
 
     def __init__(self, parent: tk.Misc, command, bg: str = SCROLL_TRACK, width: int = 8) -> None:
@@ -127,6 +127,9 @@ class _DarkScrollbar(tk.Canvas):
         if self._dragging:
             self._dragging = False
             self._redraw()
+
+
+_DarkScrollbar = DarkScrollbar
 
 
 class ScrollableFrame(tk.Frame):

@@ -20,6 +20,7 @@ from core.vision import (
     compute_class_bar_change,
     detect_gift_card_red_notice,
     find_image_center,
+    find_image_center_full_res,
     get_button_visual_stats,
     get_class_bar_region,
     get_grid_region,
@@ -35,6 +36,7 @@ from core.window import (
     WindowRect,
     compute_virtual_stage,
     find_hearthstone_window,
+    find_hearthstone_window_handle,
     focus_window,
     is_hearthstone_active,
     rel_to_screen,
@@ -95,6 +97,16 @@ def _clamp_to_client(pt: tuple[int, int], client_rect: WindowRect, margin: int =
     return (x, y)
 
 
+def _compute_safe_hover_point(
+    disenchant_pos: tuple[int, int],
+    stage: WindowRect,
+    client_rect: WindowRect,
+) -> tuple[int, int]:
+    """在分解按钮正上方生成局部避让坐标，避免软件光标遮挡按钮或底部尘数，也不再将鼠标甩到屏幕左侧。"""
+    offset_y = max(90, int(round(0.11 * stage.height)))
+    return _clamp_to_client((disenchant_pos[0], disenchant_pos[1] - offset_y), client_rect)
+
+
 def compute_card_reconciliation(
     actual_delta: int,
     expected_dust: int,
@@ -150,49 +162,63 @@ def _is_button_still_enabled(
     )
 
 
+def _make_stage_roi(
+    rel_center: list[float] | tuple[float, float],
+    pad_left: float,
+    pad_right: float,
+    pad_top: float,
+    pad_bottom: float,
+    stage: WindowRect,
+    client_rect: WindowRect,
+) -> tuple[int, int, int, int]:
+    """根据虚拟参考框内的相对锚点与四周容差，生成裁剪到游戏客户区内的识别子区域。"""
+    cx, cy = float(rel_center[0]), float(rel_center[1])
+    left = max(client_rect.left, stage.left + int(round((cx - pad_left) * stage.width)))
+    top = max(client_rect.top, stage.top + int(round((cy - pad_top) * stage.height)))
+    right = min(client_rect.right, stage.left + int(round((cx + pad_right) * stage.width)))
+    bottom = min(client_rect.bottom, stage.top + int(round((cy + pad_bottom) * stage.height)))
+    return (left, top, max(1, right - left), max(1, bottom - top))
+
+
 def resolve_layout_from_client_rect(cfg: AppConfig, client_rect: WindowRect) -> dict:
     """Resolve all screen coordinates and monitoring regions from a Hearthstone client rect."""
     stage = compute_virtual_stage(client_rect)
     pos_tl = _clamp_to_client(rel_to_screen(cfg.rel_card_top_left, stage), client_rect)
     pos_br = _clamp_to_client(rel_to_screen(cfg.rel_card_bottom_right, stage), client_rect)
-    pos_blank = _clamp_to_client(rel_to_screen(cfg.rel_blank, stage), client_rect)
     pos_next_page = _clamp_to_client(rel_to_screen(cfg.rel_next_page, stage), client_rect)
     pos_class_bar = _clamp_to_client(rel_to_screen(cfg.rel_class_bar, stage), client_rect)
     slots = compute_card_slots(pos_tl, pos_br, rows=2, cols=4)
     grid_region = get_grid_region(pos_tl, pos_br, stage)
     class_bar_region = get_class_bar_region(pos_tl, pos_br, pos_class_bar, stage)
-    # "无法制作" banner only appears in the bottom-center action area of the card detail view
-    uc_left = max(client_rect.left, stage.left + int(round(0.22 * stage.width)))
-    uc_top = max(client_rect.top, stage.top + int(round(0.72 * stage.height)))
-    uc_right = min(client_rect.right, stage.left + int(round(0.72 * stage.width)))
-    uc_bottom = min(client_rect.bottom, stage.top + int(round(0.96 * stage.height)))
-    uncraftable_region = (
-        uc_left,
-        uc_top,
-        max(1, uc_right - uc_left),
-        max(1, uc_bottom - uc_top),
+
+    # Localized recognition ROIs derived from per-template memorized/default anchor centers
+    disenchant_region = _make_stage_roi(
+        cfg.rel_disenchant_btn, 0.16, 0.16, 0.11, 0.11, stage, client_rect
     )
-    # Right-side flavor parchment box in card detail view (where red gift-card notice appears)
-    fl_left = max(client_rect.left, stage.left + int(round(0.62 * stage.width)))
-    fl_top = max(client_rect.top, stage.top + int(round(0.28 * stage.height)))
-    fl_right = min(client_rect.right, stage.left + int(round(0.84 * stage.width)))
-    fl_bottom = min(client_rect.bottom, stage.top + int(round(0.56 * stage.height)))
-    flavor_box_region = (
-        fl_left,
-        fl_top,
-        max(1, fl_right - fl_left),
-        max(1, fl_bottom - fl_top),
+    confirm_dialog_region = _make_stage_roi(
+        cfg.rel_confirm_btn, 0.20, 0.22, 0.18, 0.16, stage, client_rect
+    )
+    deck_warning_region = _make_stage_roi(
+        cfg.rel_deck_warning, 0.22, 0.22, 0.16, 0.16, stage, client_rect
+    )
+    uncraftable_region = _make_stage_roi(
+        cfg.rel_uncraftable, 0.24, 0.24, 0.12, 0.12, stage, client_rect
+    )
+    flavor_box_region = _make_stage_roi(
+        cfg.rel_gift_notice, 0.13, 0.13, 0.15, 0.15, stage, client_rect
     )
     return {
         "stage": stage,
         "pos_tl": pos_tl,
         "pos_br": pos_br,
-        "pos_blank": pos_blank,
         "pos_next_page": pos_next_page,
         "pos_class_bar": pos_class_bar,
         "slots": slots,
         "grid_region": grid_region,
         "class_bar_region": class_bar_region,
+        "disenchant_region": disenchant_region,
+        "confirm_dialog_region": confirm_dialog_region,
+        "deck_warning_region": deck_warning_region,
         "uncraftable_region": uncraftable_region,
         "flavor_box_region": flavor_box_region,
     }
@@ -311,6 +337,28 @@ class AutoDustEngine:
         except Exception:
             return None
 
+    def _dismiss_confirm_dialog(
+        self,
+        *,
+        confirm_img: np.ndarray,
+        confirm_scale: float | None,
+        confidence: float,
+        confirm_dialog_region: tuple[int, int, int, int],
+    ) -> None:
+        """通过 ESC 关闭二次确认弹窗并校验消失（最多重试 2 次）。"""
+        for _attempt in range(2):
+            pyautogui.press("esc")
+            if self._interruptible_sleep(0.22):
+                break
+            still_pos, _, _, _ = find_image_center(
+                confirm_img,
+                confidence=confidence,
+                region=confirm_dialog_region,
+                cached_scale=confirm_scale,
+            )
+            if still_pos is None:
+                break
+
     def _run_worker(self, cfg: AppConfig) -> None:
         stop_reason = "运行结束"
         start_ts = time.monotonic()
@@ -350,6 +398,19 @@ class AutoDustEngine:
                 resolve_template_path("uncraftable.png", cfg.language)
             )
 
+            deck_warning_img = None
+            if cfg.skip_deck_cards:
+                deck_warning_img = load_template(
+                    resolve_template_path("deck_warning.png", cfg.language)
+                )
+                if deck_warning_img is not None:
+                    self._log("info", "已开启卡组白名单防误拆保护（检测到套牌使用警告将自动取消并跳过）。")
+                else:
+                    self._log(
+                        "warn",
+                        "未找到卡组使用警告模板 (deck_warning.png)，白名单防误拆保护未生效。",
+                    )
+
             # Register global stop hotkey
             stop_key = (cfg.stop_key or "f8").strip().lower()
             try:
@@ -375,13 +436,16 @@ class AutoDustEngine:
                 f"弹窗策略: {confirm_label} | 上限: {cfg.max_count if cfg.max_count > 0 else '不限'}",
             )
 
-            # Auto-focus Hearthstone window if enabled
+            # 默认开始时自动切到炉石窗口（含还原最小化窗口）
             auto_focused = False
-            if cfg.auto_focus_hearthstone:
-                found_hs = find_hearthstone_window(cfg.window_keywords, exclude_hwnd=self._exclude_hwnd)
-                if found_hs and focus_window(found_hs[0]):
-                    auto_focused = True
-                    self._log("info", "已自动将炉石传说窗口置前。")
+            found_hs = find_hearthstone_window_handle(
+                cfg.window_keywords,
+                exclude_hwnd=self._exclude_hwnd,
+                include_minimized=True,
+            )
+            if found_hs and focus_window(found_hs[0]):
+                auto_focused = True
+                self._log("info", "已自动将炉石传说窗口置前。")
 
             # Countdown for user to switch into Hearthstone (shorter if already auto-focused)
             base_countdown = max(1, int(round(cfg.countdown_seconds)))
@@ -399,19 +463,20 @@ class AutoDustEngine:
                     stop_reason = "启动前已取消"
                     return
 
-            # One last focus attempt right before scanning if enabled
-            if cfg.auto_focus_hearthstone:
-                active_now, _, _, _ = is_hearthstone_active(
-                    cfg.window_keywords, exclude_hwnd=self._exclude_hwnd
+            # 扫描前最后确认炉石位于前台
+            active_now, _, _, _ = is_hearthstone_active(
+                cfg.window_keywords, exclude_hwnd=self._exclude_hwnd
+            )
+            if not active_now:
+                found_hs = find_hearthstone_window_handle(
+                    cfg.window_keywords,
+                    exclude_hwnd=self._exclude_hwnd,
+                    include_minimized=True,
                 )
-                if not active_now:
-                    found_hs = find_hearthstone_window(
-                        cfg.window_keywords, exclude_hwnd=self._exclude_hwnd
-                    )
-                    if found_hs and focus_window(found_hs[0]):
-                        if self._interruptible_sleep(0.25):
-                            stop_reason = "启动前已取消"
-                            return
+                if found_hs and focus_window(found_hs[0]):
+                    if self._interruptible_sleep(0.25):
+                        stop_reason = "启动前已取消"
+                        return
 
             self._stats.state = "running"
             self._stats.status_text = "演练扫描中..." if cfg.dry_run else "自动分解中..."
@@ -421,6 +486,7 @@ class AutoDustEngine:
             initial_class_bar = None
             disenchant_scale = None
             confirm_scale = None
+            deck_warning_scale = None
             gift_card_scale = None
             uncraftable_scale = None
             layout = None
@@ -462,14 +528,18 @@ class AutoDustEngine:
                     initial_class_bar = None
                     disenchant_scale = None
                     confirm_scale = None
+                    deck_warning_scale = None
                     gift_card_scale = None
                     uncraftable_scale = None
 
                 slots = layout["slots"]
-                pos_blank = layout["pos_blank"]
                 pos_next_page = layout["pos_next_page"]
                 grid_region = layout["grid_region"]
                 class_bar_region = layout["class_bar_region"]
+                disenchant_region = layout["disenchant_region"]
+                confirm_dialog_region = layout["confirm_dialog_region"]
+                deck_warning_region = layout["deck_warning_region"]
+                flavor_box_region = layout["flavor_box_region"]
                 search_region = client_rect.as_tuple()
 
                 # Class-switch protection check
@@ -482,8 +552,8 @@ class AutoDustEngine:
                         for _ in range(3):
                             cur_brightness = float(np.mean(current_class_bar))
                             if cur_brightness < init_brightness - 12.0:
-                                reliable_click(pos_blank[0], pos_blank[1], button="left")
-                                if self._interruptible_sleep(0.7):
+                                pyautogui.press("esc")
+                                if self._interruptible_sleep(0.5):
                                     break
                                 current_class_bar = grab_grayscale_array(class_bar_region)
                             else:
@@ -539,15 +609,18 @@ class AutoDustEngine:
                 self._stats.current_slot = slot_idx + 1
                 self._emit_stats()
                 card_x, card_y = slots[slot_idx]
+                before_click_brightness = float(np.mean(grab_grayscale_array(class_bar_region)))
 
                 # 1. Right-click card slot to open detail view
                 reliable_click(card_x, card_y, button="right")
 
-                # 2. Wait for Disenchant button (or "无法制作" banner for fast skip) within Hearthstone window
+                # 2. Wait for Disenchant button (or "无法制作" banner for fast skip) within localized ROIs
                 watch_templates: list[tuple[str, np.ndarray, float | None]] = [
                     ("disenchant", disenchant_img, disenchant_scale)
                 ]
-                watch_options: dict[str, dict] = {}
+                watch_options: dict[str, dict] = {
+                    "disenchant": {"region": disenchant_region},
+                }
                 if uncraftable_img is not None:
                     watch_templates.append(("uncraftable", uncraftable_img, uncraftable_scale))
                     # 宁可漏检走超时跳过，绝不误杀可分解卡：限定底部按钮区 + 粗匹配过滤 + 全分辨率高阈值核验
@@ -578,7 +651,7 @@ class AutoDustEngine:
                         "info",
                         f"[跳过] 第 {slot_idx + 1} 格无法分解（检测到「无法制作」，相似度 {hit_score:.2f}）",
                     )
-                    reliable_click(pos_blank[0], pos_blank[1], button="left")
+                    pyautogui.press("esc")
                     slot_idx += 1
                     if self._interruptible_sleep(0.25):
                         break
@@ -593,7 +666,7 @@ class AutoDustEngine:
                     fb_pos, fb_score, fb_scale, _ = find_image_center(
                         disenchant_img,
                         confidence=cfg.confidence,
-                        region=search_region,
+                        region=disenchant_region,
                         cached_scale=None,
                     )
                     if fb_pos is not None:
@@ -624,7 +697,10 @@ class AutoDustEngine:
                             debug_shots_saved += 1
                             self._log("warn", f"[调试] 已保存识别失败现场截图：{saved}")
 
-                    reliable_click(pos_blank[0], pos_blank[1], button="left")
+                    # 仅在确认背景变暗（确实打开了卡牌弹窗）时按 ESC，避免空槽误按 ESC 弹出游戏菜单
+                    after_click_brightness = float(np.mean(grab_grayscale_array(class_bar_region)))
+                    if after_click_brightness < before_click_brightness - 10.0:
+                        pyautogui.press("esc")
                     slot_idx += 1
                     if self._interruptible_sleep(0.3):
                         break
@@ -639,14 +715,14 @@ class AutoDustEngine:
                 settled_pos, _, settled_scale, _ = find_image_center(
                     disenchant_img,
                     confidence=cfg.confidence,
-                    region=search_region,
+                    region=disenchant_region,
                     cached_scale=disenchant_scale,
                 )
                 if settled_pos is None and disenchant_scale is not None:
                     settled_pos, _, settled_scale, _ = find_image_center(
                         disenchant_img,
                         confidence=cfg.confidence,
-                        region=search_region,
+                        region=disenchant_region,
                         cached_scale=None,
                     )
                 if settled_pos is not None:
@@ -656,8 +732,9 @@ class AutoDustEngine:
                     disenchant_scale = best_scale
 
                 # Read per-card +N dust value from the green bar below Disenchant button
+                stage_h = layout["stage"].height
                 card_dust = read_card_dust_value(
-                    disenchant_pos, disenchant_img, disenchant_scale
+                    disenchant_pos, disenchant_img, disenchant_scale, stage_height=stage_h
                 )
 
                 # Free gift card protection (3 independent safeguards: +1 dust, template match, red notice text)
@@ -673,7 +750,7 @@ class AutoDustEngine:
                         gift_pos, gift_score, hit_gift_scale, _ = find_image_center(
                             gift_card_img,
                             confidence=gift_conf,
-                            region=search_region,
+                            region=flavor_box_region,
                             cached_scale=gift_card_scale,
                             extra_scales=[stage_scale],
                         )
@@ -681,7 +758,7 @@ class AutoDustEngine:
                             gift_pos, gift_score, hit_gift_scale, _ = find_image_center(
                                 gift_card_img,
                                 confidence=gift_conf,
-                                region=search_region,
+                                region=flavor_box_region,
                                 cached_scale=None,
                                 extra_scales=[stage_scale],
                             )
@@ -703,7 +780,7 @@ class AutoDustEngine:
                             "info",
                             f"[跳过] 第 {slot_idx + 1} 格为免费赠送卡（{gift_skip_reason}）",
                         )
-                        reliable_click(pos_blank[0], pos_blank[1], button="left")
+                        pyautogui.press("esc")
                         slot_idx += 1
                         if self._interruptible_sleep(0.3):
                             break
@@ -719,7 +796,7 @@ class AutoDustEngine:
                     )
                     if self._interruptible_sleep(0.45):
                         break
-                    reliable_click(pos_blank[0], pos_blank[1], button="left")
+                    pyautogui.press("esc")
                     slot_idx += 1
                     if self._interruptible_sleep(0.35):
                         break
@@ -727,7 +804,7 @@ class AutoDustEngine:
 
                 # Cross-check previous card's actual dust arrival using bottom panel total dust
                 cur_panel_total = read_panel_total_dust(
-                    disenchant_pos, disenchant_img, disenchant_scale
+                    disenchant_pos, disenchant_img, disenchant_scale, stage_height=stage_h
                 )
                 if prev_card_total is not None and cur_panel_total is not None:
                     actual_delta = cur_panel_total - prev_card_total
@@ -762,10 +839,20 @@ class AutoDustEngine:
                     prev_card_unit_dust = None
                     prev_card_unknown = 0
 
-                # Move cursor away from button before baseline sampling to avoid software cursor/hover interference
-                pyautogui.moveTo(pos_blank[0], pos_blank[1], duration=0.015)
-                if self._interruptible_sleep(0.03):
-                    break
+                # Move cursor off Disenchant button only when it is actually near the button
+                safe_hover_pos = _compute_safe_hover_point(
+                    disenchant_pos, layout["stage"], client_rect
+                )
+                cur_mx, cur_my = pyautogui.position()
+                if (
+                    abs(cur_mx - disenchant_pos[0])
+                    < max(120, int(round(0.12 * layout["stage"].width)))
+                    and abs(cur_my - disenchant_pos[1])
+                    < max(90, int(round(0.10 * layout["stage"].height)))
+                ):
+                    pyautogui.moveTo(safe_hover_pos[0], safe_hover_pos[1], duration=0.015)
+                    if self._interruptible_sleep(0.03):
+                        break
                 enabled_stats = get_button_visual_stats(
                     disenchant_pos, disenchant_img, disenchant_scale
                 )
@@ -791,12 +878,55 @@ class AutoDustEngine:
                             timeout=cfg.confirm_wait_timeout,
                             confidence=cfg.confidence,
                             stop_event=self._stop_event,
-                            region=search_region,
+                            region=confirm_dialog_region,
                             cached_scale=confirm_scale,
                         )
                         if self._stop_event.is_set():
                             break
                         if confirm_pos is not None:
+                            popup_settled = False
+                            # 白名单防误拆：确认前先在弹窗局部区域全分辨率检测“以下套牌将无法运作”警告文案
+                            if cfg.skip_deck_cards and deck_warning_img is not None:
+                                if self._interruptible_sleep(0.22):
+                                    break
+                                popup_settled = True
+                                stage_scale = round(layout["stage"].height / 1440.0, 3)
+                                dw_conf = min(cfg.confidence, 0.72)
+                                dw_extra_scales = [
+                                    s for s in (hit_confirm_scale, confirm_scale, stage_scale) if s
+                                ]
+                                dw_pos, dw_score, hit_dw_scale, _ = find_image_center_full_res(
+                                    deck_warning_img,
+                                    confidence=dw_conf,
+                                    region=deck_warning_region,
+                                    cached_scale=deck_warning_scale,
+                                    extra_scales=dw_extra_scales,
+                                )
+                                if dw_pos is None and deck_warning_scale is not None:
+                                    dw_pos, dw_score, hit_dw_scale, _ = find_image_center_full_res(
+                                        deck_warning_img,
+                                        confidence=dw_conf,
+                                        region=deck_warning_region,
+                                        cached_scale=None,
+                                        extra_scales=dw_extra_scales,
+                                    )
+                                if dw_pos is not None:
+                                    deck_warning_scale = hit_dw_scale
+                                    self._dismiss_confirm_dialog(
+                                        confirm_img=confirm_img,
+                                        confirm_scale=confirm_scale,
+                                        confidence=cfg.confidence,
+                                        confirm_dialog_region=confirm_dialog_region,
+                                    )
+                                    skipped_by_confirm = True
+                                    self._stats.skipped += 1
+                                    self._emit_stats()
+                                    self._log(
+                                        "warn",
+                                        f"[白名单保护] 第 {slot_idx + 1} 格卡牌正在套牌中使用（相似度 {dw_score:.2f}），已自动取消并跳过。",
+                                    )
+                                    break
+
                             if confirm_action == "ignore":
                                 stop_for_ignored_confirm = True
                                 stop_reason = (
@@ -805,12 +935,14 @@ class AutoDustEngine:
                                 self._log("warn", f"[停止] {stop_reason}。")
                                 break
                             elif confirm_action == "skip":
-                                # Wait for popup animation to finish before sending ESC
-                                if self._interruptible_sleep(0.18):
+                                if not popup_settled and self._interruptible_sleep(0.18):
                                     break
-                                pyautogui.press("esc")
-                                if self._interruptible_sleep(0.25):
-                                    break
+                                self._dismiss_confirm_dialog(
+                                    confirm_img=confirm_img,
+                                    confirm_scale=confirm_scale,
+                                    confidence=cfg.confidence,
+                                    confirm_dialog_region=confirm_dialog_region,
+                                )
                                 skipped_by_confirm = True
                                 self._stats.skipped += 1
                                 self._emit_stats()
@@ -822,19 +954,19 @@ class AutoDustEngine:
                             else:
                                 # Wait for popup scale-in animation to finish, then re-locate
                                 # the settled Confirm button so we don't click a mid-animation offset.
-                                if self._interruptible_sleep(0.25):
+                                if not popup_settled and self._interruptible_sleep(0.25):
                                     break
                                 settled_confirm_pos, settled_score, settled_scale, _ = find_image_center(
                                     confirm_img,
                                     confidence=cfg.confidence,
-                                    region=search_region,
+                                    region=confirm_dialog_region,
                                     cached_scale=confirm_scale,
                                 )
                                 if settled_confirm_pos is None and confirm_scale is not None:
                                     settled_confirm_pos, settled_score, settled_scale, _ = find_image_center(
                                         confirm_img,
                                         confidence=cfg.confidence,
-                                        region=search_region,
+                                        region=confirm_dialog_region,
                                         cached_scale=None,
                                     )
                                 if settled_confirm_pos is not None:
@@ -854,13 +986,15 @@ class AutoDustEngine:
                                         hold_range=(0.06, 0.08),
                                         post_wait=0.08,
                                     )
-                                    pyautogui.moveTo(pos_blank[0], pos_blank[1], duration=0.02)
+                                    pyautogui.moveTo(
+                                        safe_hover_pos[0], safe_hover_pos[1], duration=0.02
+                                    )
                                     if self._interruptible_sleep(0.22):
                                         break
                                     still_pos, _, retry_scale, _ = find_image_center(
                                         confirm_img,
                                         confidence=cfg.confidence,
-                                        region=search_region,
+                                        region=confirm_dialog_region,
                                         cached_scale=None if attempt >= 1 else confirm_scale,
                                     )
                                     if still_pos is None:
@@ -888,9 +1022,10 @@ class AutoDustEngine:
                     if confirm_failed or stop_for_ignored_confirm:
                         break
 
-                    # Move cursor away immediately so Hearthstone's bright software cursor
+                    # Move cursor just above the Disenchant button so Hearthstone's bright software cursor
                     # does not cover the button or trigger hover highlights during detection.
-                    pyautogui.moveTo(pos_blank[0], pos_blank[1], duration=0.015)
+                    if not confirmed:
+                        pyautogui.moveTo(safe_hover_pos[0], safe_hover_pos[1], duration=0.015)
                     # 二次确认弹窗关闭后，炉石需要更长时间完成遮罩淡出、碎裂动画与按钮解锁，
                     # 否则紧接着连拆下一张时点击会被吞掉。
                     settle_wait = random.uniform(0.78, 0.92) if confirmed else random.uniform(0.32, 0.40)
@@ -906,13 +1041,13 @@ class AutoDustEngine:
                     ):
                         expected_after = cur_panel_total + (same_card_clicks + 1) * card_dust
                         after_total = read_panel_total_dust(
-                            disenchant_pos, disenchant_img, disenchant_scale
+                            disenchant_pos, disenchant_img, disenchant_scale, stage_height=stage_h
                         )
                         if after_total is not None and after_total < expected_after:
                             if self._interruptible_sleep(0.28):
                                 break
                             recheck_total = read_panel_total_dust(
-                                disenchant_pos, disenchant_img, disenchant_scale
+                                disenchant_pos, disenchant_img, disenchant_scale, stage_height=stage_h
                             )
                             if recheck_total is not None:
                                 after_total = recheck_total
@@ -963,7 +1098,7 @@ class AutoDustEngine:
                     if confirmed and cur_panel_total is not None and card_dust is not None:
                         expected_cur = cur_panel_total + same_card_clicks * card_dust
                         settled_total = read_panel_total_dust(
-                            disenchant_pos, disenchant_img, disenchant_scale
+                            disenchant_pos, disenchant_img, disenchant_scale, stage_height=stage_h
                         )
                         if settled_total is not None and settled_total < expected_cur:
                             if self._interruptible_sleep(0.35):
@@ -980,7 +1115,7 @@ class AutoDustEngine:
                     and card_unknown_clicks == 0
                 ):
                     end_total = read_panel_total_dust(
-                        disenchant_pos, disenchant_img, disenchant_scale
+                        disenchant_pos, disenchant_img, disenchant_scale, stage_height=stage_h
                     )
                     if end_total is not None:
                         actual_delta = end_total - cur_panel_total
@@ -989,7 +1124,7 @@ class AutoDustEngine:
                         elif 0 <= actual_delta < card_expected_dust:
                             if not self._interruptible_sleep(0.25):
                                 recheck_total = read_panel_total_dust(
-                                    disenchant_pos, disenchant_img, disenchant_scale
+                                    disenchant_pos, disenchant_img, disenchant_scale, stage_height=stage_h
                                 )
                                 if recheck_total is not None:
                                     actual_delta = recheck_total - cur_panel_total
@@ -1038,8 +1173,8 @@ class AutoDustEngine:
                 if stop_for_ignored_confirm or self._stop_event.is_set():
                     break
 
-                # Close card preview; advance slot_idx if skipped by confirm dialog
-                reliable_click(pos_blank[0], pos_blank[1], button="left")
+                # Close card preview via ESC; advance slot_idx if skipped by confirm dialog
+                pyautogui.press("esc")
                 if skipped_by_confirm:
                     slot_idx += 1
                     if self._interruptible_sleep(0.35):
@@ -1073,7 +1208,7 @@ class AutoDustEngine:
                 "info",
                 f"运行结束：共分解 {self._stats.disenchanted} 张，获得奥术之尘 +{self._stats.dust_gained:,}，跳过 {self._stats.skipped} 格，翻页 {self._stats.page_turns} 次。",
             )
-            self._play_finish_sound(cfg.play_sound_on_finish)
+            self._play_finish_sound(True)
             if self._on_finished:
                 self._on_finished(
                     EngineStats(

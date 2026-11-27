@@ -7,7 +7,7 @@ from typing import Callable
 
 from PIL import Image, ImageTk
 
-from core.config import AppConfig, SPEED_PRESETS
+from core.config import AppConfig, DEFAULT_REL_POSITIONS, SPEED_PRESETS
 from core.paths import (
     get_logs_dir,
     get_user_assets_dir,
@@ -17,8 +17,9 @@ from core.paths import (
     save_custom_template_from_file,
     save_custom_template_from_image,
 )
-from core.vision import find_image_center, load_template
-from core.window import find_hearthstone_window
+from core.engine import resolve_layout_from_client_rect
+from core.vision import find_image_center, find_image_center_full_res, load_template
+from core.window import compute_virtual_stage, find_hearthstone_window, screen_to_rel
 from ui.overlay import MatchHighlightOverlay
 from ui.snip_tool import ScreenSnipOverlay
 from ui.theme import (
@@ -39,6 +40,14 @@ from ui.theme import (
     ScrollableFrame,
 )
 
+TEMPLATE_ANCHOR_FIELDS: dict[str, str] = {
+    "disenchant.png": "rel_disenchant_btn",
+    "confirm.png": "rel_confirm_btn",
+    "deck_warning.png": "rel_deck_warning",
+    "gift_card.png": "rel_gift_notice",
+    "uncraftable.png": "rel_uncraftable",
+}
+
 TEMPLATE_SPECS = [
     (
         "disenchant.png",
@@ -49,6 +58,11 @@ TEMPLATE_SPECS = [
         "confirm.png",
         "确认弹窗按钮模板",
         "分解卡牌触发二次确认时，弹出的「确认」按钮（用于自动确认或跳过）。",
+    ),
+    (
+        "deck_warning.png",
+        "卡组使用警告文案模板",
+        "弹窗内的「你确定吗？以下套牌将无法运作：」文案（白名单防误拆）。",
     ),
     (
         "gift_card.png",
@@ -76,6 +90,9 @@ class ConfigTabView(tk.Frame):
         on_config_changed: Callable[[], None],
         on_reset_all: Callable[[], None],
         on_log: Callable[[str, str], None],
+        on_preview_overlay: Callable[[], None] | None = None,
+        on_open_calibrate: Callable[[], None] | None = None,
+        on_reset_coordinates: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(parent, bg=BG_MAIN)
         self._root = root_win
@@ -85,10 +102,17 @@ class ConfigTabView(tk.Frame):
         self._on_config_changed = on_config_changed
         self._on_reset_all = on_reset_all
         self._on_log = on_log
+        self._on_preview_overlay = on_preview_overlay
+        self._on_open_calibrate = on_open_calibrate
+        self._on_reset_coordinates = on_reset_coordinates
 
         self._thumb_refs: dict[str, ImageTk.PhotoImage] = {}
         self._tpl_widgets: dict[str, dict] = {}
         self._highlight_overlay: MatchHighlightOverlay | None = None
+        self._preview_win: tk.Toplevel | None = None
+        self._preview_img_ref: ImageTk.PhotoImage | None = None
+        self._btn_calibrate: tk.Button | None = None
+        self._btn_reset_coords: tk.Button | None = None
 
         self._init_vars()
         self._build_ui()
@@ -111,12 +135,84 @@ class ConfigTabView(tk.Frame):
         self._scroller.pack(fill="both", expand=True)
         body = self._scroller.inner
 
+        # ─── Section 0: Coordinate Alignment & Calibration ────────────
+        if self._on_preview_overlay or self._on_open_calibrate or self._on_reset_coordinates:
+            coord_card = tk.Frame(body, bg=BG_CARD, padx=12, pady=10)
+            coord_card.pack(fill="x", pady=(2, 10))
+
+            tk.Label(
+                coord_card,
+                text="点击坐标与落点校准",
+                bg=BG_CARD,
+                fg=ACCENT_GOLD,
+                font=(FONT_FAMILY, 10, "bold"),
+                anchor="w",
+            ).pack(fill="x")
+            tk.Label(
+                coord_card,
+                text="首次使用或更换窗口比例后，可先预览落点检查红圈是否对齐；若偏移请执行 4 点校准。",
+                bg=BG_CARD,
+                fg=FG_MUTED,
+                font=(FONT_FAMILY, 8),
+                anchor="w",
+            ).pack(fill="x", pady=(2, 8))
+
+            coord_btns = tk.Frame(coord_card, bg=BG_CARD)
+            coord_btns.pack(fill="x")
+            if self._on_preview_overlay:
+                tk.Button(
+                    coord_btns,
+                    text="👁 预览落点",
+                    command=self._on_preview_overlay,
+                    bg=BG_INPUT,
+                    fg=FG_TEXT,
+                    activebackground=BG_HOVER,
+                    activeforeground="#ffffff",
+                    relief="flat",
+                    font=(FONT_FAMILY, 9),
+                    padx=10,
+                    pady=5,
+                    cursor="hand2",
+                ).pack(side="left", padx=(0, 6))
+            if self._on_open_calibrate:
+                self._btn_calibrate = tk.Button(
+                    coord_btns,
+                    text="🎯 校准坐标",
+                    command=self._on_open_calibrate,
+                    bg=BG_INPUT,
+                    fg=ACCENT_CYAN,
+                    activebackground=BG_HOVER,
+                    activeforeground="#ffffff",
+                    relief="flat",
+                    font=(FONT_FAMILY, 9, "bold"),
+                    padx=10,
+                    pady=5,
+                    cursor="hand2",
+                )
+                self._btn_calibrate.pack(side="left", padx=(0, 6))
+            if self._on_reset_coordinates:
+                self._btn_reset_coords = tk.Button(
+                    coord_btns,
+                    text="↺ 恢复默认坐标",
+                    command=self._on_reset_coordinates,
+                    bg=BG_INPUT,
+                    fg=FG_SUBTEXT,
+                    activebackground=BG_HOVER,
+                    activeforeground="#ffffff",
+                    relief="flat",
+                    font=(FONT_FAMILY, 9),
+                    padx=10,
+                    pady=5,
+                    cursor="hand2",
+                )
+                self._btn_reset_coords.pack(side="left")
+
         # ─── Section 1: Template Management ───────────────────────────
         tpl_header = tk.Frame(body, bg=BG_MAIN)
         tpl_header.pack(fill="x", pady=(2, 8))
         tk.Label(
             tpl_header,
-            text="图像模板管理（识别不准时可自定义上传或框选替换）",
+            text="图像模板管理（框选可替换图片并同步记忆大致识别位置）",
             bg=BG_MAIN,
             fg=ACCENT_GOLD,
             font=(FONT_FAMILY, 10, "bold"),
@@ -363,6 +459,16 @@ class ConfigTabView(tk.Frame):
             cursor="hand2",
         ).pack(side="right")
 
+    def set_running_state(self, running: bool) -> None:
+        """运行期间禁用坐标校准与恢复按钮。"""
+        state = "disabled" if running else "normal"
+        for btn in (self._btn_calibrate, self._btn_reset_coords):
+            if btn is not None:
+                try:
+                    btn.configure(state=state)
+                except Exception:
+                    pass
+
     def _build_template_card(
         self, parent: tk.Misc, filename: str, title: str, desc: str
     ) -> None:
@@ -372,14 +478,32 @@ class ConfigTabView(tk.Frame):
         top_row = tk.Frame(card, bg=BG_CARD)
         top_row.pack(fill="x")
 
-        # Left thumbnail box
+        # Left thumbnail box (click to inspect full-size template image)
         thumb_frame = tk.Frame(
-            top_row, bg=BG_INPUT, width=92, height=54, highlightthickness=1, highlightbackground="#2f3549"
+            top_row,
+            bg=BG_INPUT,
+            width=92,
+            height=54,
+            highlightthickness=1,
+            highlightbackground="#2f3549",
+            cursor="hand2",
         )
         thumb_frame.pack(side="left", padx=(0, 8))
         thumb_frame.pack_propagate(False)
-        thumb_lbl = tk.Label(thumb_frame, bg=BG_INPUT, fg=FG_MUTED, text="无预览", font=(FONT_FAMILY, 8))
+        thumb_lbl = tk.Label(
+            thumb_frame, bg=BG_INPUT, fg=FG_MUTED, text="无预览", font=(FONT_FAMILY, 8), cursor="hand2"
+        )
         thumb_lbl.pack(expand=True)
+        for tw in (thumb_frame, thumb_lbl):
+            tw.bind("<Button-1>", lambda _e, f=filename, t=title: self._preview_template_image(f, t))
+            tw.bind(
+                "<Enter>",
+                lambda _e, fr=thumb_frame: fr.configure(highlightbackground=ACCENT_GOLD),
+            )
+            tw.bind(
+                "<Leave>",
+                lambda _e, fr=thumb_frame: fr.configure(highlightbackground="#2f3549"),
+            )
 
         # Right info & buttons
         info = tk.Frame(top_row, bg=BG_CARD)
@@ -415,23 +539,30 @@ class ConfigTabView(tk.Frame):
         )
         size_lbl.pack(side="right")
 
-        tk.Label(
+        desc_lbl = tk.Label(
             info,
             text=desc,
             bg=BG_CARD,
             fg=FG_MUTED,
             font=(FONT_FAMILY, 8),
+            justify="left",
             anchor="w",
-        ).pack(fill="x", pady=(2, 6))
+        )
+        desc_lbl.pack(fill="x", pady=(2, 6))
+        info.bind(
+            "<Configure>",
+            lambda e, lbl=desc_lbl: lbl.configure(wraplength=max(160, e.width - 6)),
+            add="+",
+        )
 
         btn_row = tk.Frame(info, bg=BG_CARD)
         btn_row.pack(fill="x")
 
         self._make_small_btn(
-            btn_row, "📁 上传", lambda f=filename: self._upload_template(f)
+            btn_row, "✂ 框选并校准", lambda f=filename, t=title: self._snip_template(f, t)
         ).pack(side="left", padx=(0, 5))
         self._make_small_btn(
-            btn_row, "✂ 框选", lambda f=filename, t=title: self._snip_template(f, t)
+            btn_row, "📁 上传", lambda f=filename: self._upload_template(f)
         ).pack(side="left", padx=(0, 5))
         self._make_small_btn(
             btn_row, "🔍 测试识别", lambda f=filename, t=title: self._test_template(f, t), fg=ACCENT_CYAN
@@ -447,7 +578,13 @@ class ConfigTabView(tk.Frame):
             bg=BG_CARD,
             fg=FG_MUTED,
             font=(FONT_FAMILY, 8),
+            justify="left",
             anchor="w",
+        )
+        card.bind(
+            "<Configure>",
+            lambda e, lbl=status_lbl: lbl.configure(wraplength=max(200, e.width - 24)),
+            add="+",
         )
         # Keep status label hidden until there is feedback text, avoiding dead vertical space
 
@@ -494,12 +631,23 @@ class ConfigTabView(tk.Frame):
         for filename, _title, _desc in TEMPLATE_SPECS:
             self._refresh_template_card(filename)
 
+    def _is_anchor_customized(self, filename: str) -> bool:
+        field_name = TEMPLATE_ANCHOR_FIELDS.get(filename)
+        if not field_name:
+            return False
+        cur = getattr(self._cfg, field_name, None)
+        default = DEFAULT_REL_POSITIONS.get(field_name)
+        if not cur or not default or len(cur) != 2:
+            return False
+        return abs(cur[0] - default[0]) > 1e-4 or abs(cur[1] - default[1]) > 1e-4
+
     def _refresh_template_card(self, filename: str) -> None:
         w = self._tpl_widgets.get(filename)
         if not w:
             return
         path = resolve_template_path(filename, self._cfg.language)
         is_custom = is_custom_template_active(filename)
+        anchor_custom = self._is_anchor_customized(filename)
 
         if path and os.path.isfile(path):
             try:
@@ -518,8 +666,14 @@ class ConfigTabView(tk.Frame):
             w["thumb"].configure(image="", text="缺失")
             w["size"].configure(text="未找到")
 
-        if is_custom:
+        if is_custom and anchor_custom:
+            w["badge"].configure(text="自定义+已校准位置", fg=ACCENT_GOLD)
+            w["reset_btn"].configure(state="normal", fg=ACCENT_RED)
+        elif is_custom:
             w["badge"].configure(text="用户自定义", fg=ACCENT_GOLD)
+            w["reset_btn"].configure(state="normal", fg=ACCENT_RED)
+        elif anchor_custom:
+            w["badge"].configure(text="内置+已校准位置", fg=ACCENT_CYAN)
             w["reset_btn"].configure(state="normal", fg=ACCENT_RED)
         elif path:
             w["badge"].configure(text="内置默认", fg=ACCENT_BLUE)
@@ -557,19 +711,41 @@ class ConfigTabView(tk.Frame):
         self._root.withdraw()
 
         def launch_snip() -> None:
-            def on_captured(pil_img: Image.Image) -> None:
+            def on_captured(pil_img: Image.Image, screen_rect: tuple[int, int, int, int]) -> None:
                 self._root.deiconify()
                 self._root.attributes("-topmost", was_topmost)
                 self._root.lift()
                 try:
                     saved = save_custom_template_from_image(pil_img, filename)
+                    anchor_hint = ""
+                    field_name = TEMPLATE_ANCHOR_FIELDS.get(filename)
+                    if field_name:
+                        found = find_hearthstone_window(
+                            self._cfg.window_keywords, exclude_hwnd=self._get_exclude_hwnd()
+                        )
+                        if found:
+                            _hwnd, _t, client_rect = found
+                            rx, ry, rw, rh = screen_rect
+                            cx, cy = rx + rw // 2, ry + rh // 2
+                            if (
+                                client_rect.left <= cx <= client_rect.right
+                                and client_rect.top <= cy <= client_rect.bottom
+                            ):
+                                stage = compute_virtual_stage(client_rect)
+                                rel_pt = screen_to_rel((cx, cy), stage)
+                                setattr(self._cfg, field_name, rel_pt)
+                                self._on_config_changed()
+                                anchor_hint = f"，并记忆大致识别位置 ({rel_pt[0]:.2f}, {rel_pt[1]:.2f})"
                     self._refresh_template_card(filename)
                     self._set_tpl_status(
                         filename,
-                        f"✅ 框选保存成功 ({pil_img.width}×{pil_img.height} px)",
+                        f"✅ 框选保存成功 ({pil_img.width}×{pil_img.height} px){anchor_hint}",
                         ACCENT_GREEN,
                     )
-                    self._on_log("success", f"已通过框选截图更新模板 {filename} -> {saved}")
+                    self._on_log(
+                        "success",
+                        f"已通过框选更新模板 {filename} -> {saved}{anchor_hint}",
+                    )
                 except ValueError as exc:
                     messagebox.showwarning("截图不符合要求", str(exc), parent=self._root)
 
@@ -580,7 +756,7 @@ class ConfigTabView(tk.Frame):
 
             ScreenSnipOverlay(
                 self._root,
-                prompt_text=f"正在截取：{title}",
+                prompt_text=f"正在框选并校准：{title}",
                 on_captured=on_captured,
                 on_cancel=on_cancel,
             )
@@ -590,10 +766,17 @@ class ConfigTabView(tk.Frame):
     def _reset_template(self, filename: str) -> None:
         if self._is_engine_running():
             return
-        if remove_custom_template(filename):
+        removed = remove_custom_template(filename)
+        anchor_reset = False
+        field_name = TEMPLATE_ANCHOR_FIELDS.get(filename)
+        if field_name and self._is_anchor_customized(filename):
+            setattr(self._cfg, field_name, list(DEFAULT_REL_POSITIONS[field_name]))
+            self._on_config_changed()
+            anchor_reset = True
+        if removed or anchor_reset:
             self._refresh_template_card(filename)
-            self._set_tpl_status(filename, "已恢复为内置默认模板。", FG_MUTED)
-            self._on_log("info", f"已恢复 {filename} 为内置默认模板。")
+            self._set_tpl_status(filename, "已恢复为内置默认模板与默认识别位置。", FG_MUTED)
+            self._on_log("info", f"已恢复 {filename} 为内置默认模板与默认识别位置。")
 
     def _get_self_window_rect(self) -> tuple[int, int, int, int] | None:
         try:
@@ -630,13 +813,35 @@ class ConfigTabView(tk.Frame):
 
         self_rect = self._get_self_window_rect()
         threshold = self._cfg.confidence
+        layout = resolve_layout_from_client_rect(self._cfg, client_rect)
+        stage_scale = round(layout["stage"].height / 1440.0, 3)
 
-        pos, score, best_scale, _ = find_image_center(
-            tpl,
-            confidence=threshold,
-            region=client_rect.as_tuple(),
-            exclude_rect=self_rect,
-        )
+        roi_map = {
+            "disenchant.png": layout["disenchant_region"],
+            "confirm.png": layout["confirm_dialog_region"],
+            "deck_warning.png": layout["deck_warning_region"],
+            "gift_card.png": layout["flavor_box_region"],
+            "uncraftable.png": layout["uncraftable_region"],
+        }
+        search_roi = roi_map.get(filename, client_rect.as_tuple())
+
+        if filename == "deck_warning.png":
+            threshold = min(self._cfg.confidence, 0.72)
+            pos, score, best_scale, _ = find_image_center_full_res(
+                tpl,
+                confidence=threshold,
+                region=search_roi,
+                exclude_rect=self_rect,
+                extra_scales=[stage_scale],
+            )
+        else:
+            pos, score, best_scale, _ = find_image_center(
+                tpl,
+                confidence=threshold,
+                region=search_roi,
+                exclude_rect=self_rect,
+                extra_scales=[stage_scale],
+            )
 
         if pos is not None:
             th, tw = tpl.shape[:2]
@@ -773,7 +978,110 @@ class ConfigTabView(tk.Frame):
         """Flush any un-blurred advanced input fields into config and persist."""
         self._save_advanced_fields()
 
+    def _close_image_preview(self) -> None:
+        if self._preview_win is not None:
+            try:
+                if self._preview_win.winfo_exists():
+                    self._preview_win.destroy()
+            except Exception:
+                pass
+            self._preview_win = None
+        self._preview_img_ref = None
+
+    def _preview_template_image(self, filename: str, title: str) -> None:
+        path = resolve_template_path(filename, self._cfg.language)
+        if not path or not os.path.isfile(path):
+            return
+        self._close_image_preview()
+        try:
+            with Image.open(path) as img:
+                orig_w, orig_h = img.size
+                full_img = img.copy()
+        except Exception:
+            return
+
+        win = tk.Toplevel(self._root)
+        win.title(f"模板大图预览 - {title}")
+        win.configure(bg=BG_MAIN)
+        win.transient(self._root)
+        win.attributes("-topmost", True)
+        win.resizable(False, False)
+
+        # Fit comfortably within screen bounds while preserving 1:1 clarity for normal templates
+        max_w = max(320, int(win.winfo_screenwidth() * 0.8))
+        max_h = max(200, int(win.winfo_screenheight() * 0.75))
+        disp_img = full_img
+        scaled_hint = ""
+        if orig_w > max_w or orig_h > max_h:
+            disp_img = full_img.copy()
+            disp_img.thumbnail((max_w, max_h), Image.Resampling.LANCZOS)
+            scaled_hint = f"（已按比例缩放显示，原图 {orig_w}×{orig_h} px）"
+
+        tk_img = ImageTk.PhotoImage(disp_img)
+        self._preview_img_ref = tk_img
+        self._preview_win = win
+
+        outer = tk.Frame(win, bg=BG_MAIN, padx=14, pady=12)
+        outer.pack(fill="both", expand=True)
+
+        hdr = tk.Frame(outer, bg=BG_MAIN)
+        hdr.pack(fill="x", pady=(0, 8))
+        tk.Label(
+            hdr,
+            text=f"{title}  ({orig_w}×{orig_h} px){scaled_hint}",
+            bg=BG_MAIN,
+            fg=ACCENT_GOLD,
+            font=(FONT_FAMILY, 10, "bold"),
+            anchor="w",
+        ).pack(side="left")
+
+        img_box = tk.Frame(
+            outer, bg=BG_INPUT, padx=12, pady=12, highlightthickness=1, highlightbackground="#2f3549"
+        )
+        img_box.pack(fill="both", expand=True)
+        img_lbl = tk.Label(img_box, image=tk_img, bg=BG_INPUT, cursor="hand2")
+        img_lbl.pack()
+
+        footer = tk.Frame(outer, bg=BG_MAIN)
+        footer.pack(fill="x", pady=(8, 0))
+        tk.Label(
+            footer,
+            text=f"文件：{os.path.basename(path)}  |  点击图片或按 ESC 关闭",
+            bg=BG_MAIN,
+            fg=FG_MUTED,
+            font=(FONT_FAMILY, 8),
+        ).pack(side="left")
+        tk.Button(
+            footer,
+            text="关闭",
+            command=self._close_image_preview,
+            bg=BG_CARD,
+            fg=FG_TEXT,
+            activebackground=BG_HOVER,
+            activeforeground="#ffffff",
+            relief="flat",
+            font=(FONT_FAMILY, 8),
+            padx=12,
+            pady=3,
+            cursor="hand2",
+        ).pack(side="right")
+
+        img_lbl.bind("<Button-1>", lambda _e: self._close_image_preview())
+        win.bind("<Escape>", lambda _e: self._close_image_preview())
+        win.protocol("WM_DELETE_WINDOW", self._close_image_preview)
+
+        win.update_idletasks()
+        w = win.winfo_reqwidth()
+        h = win.winfo_reqheight()
+        px = self._root.winfo_rootx() + (self._root.winfo_width() - w) // 2
+        py = self._root.winfo_rooty() + (self._root.winfo_height() - h) // 2
+        px = max(20, min(win.winfo_screenwidth() - w - 20, px))
+        py = max(20, min(win.winfo_screenheight() - h - 40, py))
+        win.geometry(f"{w}x{h}+{px}+{py}")
+        win.focus_force()
+
     def close_overlays(self) -> None:
         if self._highlight_overlay is not None:
             self._highlight_overlay.close()
             self._highlight_overlay = None
+        self._close_image_preview()

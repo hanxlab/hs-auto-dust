@@ -11,15 +11,15 @@ from core.paths import get_config_path
 DEFAULT_REL_POSITIONS = {
     "rel_card_top_left": [0.2145, 0.338],
     "rel_card_bottom_right": [0.5875, 0.69],
-    # Placed on the far-left blank margin and above the mid-height prev-page arrow (x≈0.132, y≈0.506)
-    # so clicking blank on an empty slot never accidentally triggers "previous page" (even on 4:3).
-    "rel_blank": [0.07, 0.32],
     "rel_next_page": [0.6615, 0.506],
     "rel_class_bar": [0.155, 0.046],
+    # Recognition anchor centers (used to constrain template matching to localized ROIs)
+    "rel_disenchant_btn": [0.4147, 0.8475],
+    "rel_confirm_btn": [0.4359, 0.6033],
+    "rel_deck_warning": [0.4854, 0.487],
+    "rel_uncraftable": [0.4838, 0.8372],
+    "rel_gift_notice": [0.7294, 0.396],
 }
-
-# Previous default rel_blank overlapped with the left "previous page" arrow (<) on empty slots.
-_LEGACY_DEFAULT_REL_BLANK = (0.132, 0.506)
 
 SPEED_PRESETS = {
     "fast": {
@@ -57,26 +57,36 @@ class AppConfig:
     rel_card_bottom_right: list[float] = field(
         default_factory=lambda: list(DEFAULT_REL_POSITIONS["rel_card_bottom_right"])
     )
-    rel_blank: list[float] = field(
-        default_factory=lambda: list(DEFAULT_REL_POSITIONS["rel_blank"])
-    )
     rel_next_page: list[float] = field(
         default_factory=lambda: list(DEFAULT_REL_POSITIONS["rel_next_page"])
     )
     rel_class_bar: list[float] = field(
         default_factory=lambda: list(DEFAULT_REL_POSITIONS["rel_class_bar"])
     )
+    rel_disenchant_btn: list[float] = field(
+        default_factory=lambda: list(DEFAULT_REL_POSITIONS["rel_disenchant_btn"])
+    )
+    rel_confirm_btn: list[float] = field(
+        default_factory=lambda: list(DEFAULT_REL_POSITIONS["rel_confirm_btn"])
+    )
+    rel_deck_warning: list[float] = field(
+        default_factory=lambda: list(DEFAULT_REL_POSITIONS["rel_deck_warning"])
+    )
+    rel_uncraftable: list[float] = field(
+        default_factory=lambda: list(DEFAULT_REL_POSITIONS["rel_uncraftable"])
+    )
+    rel_gift_notice: list[float] = field(
+        default_factory=lambda: list(DEFAULT_REL_POSITIONS["rel_gift_notice"])
+    )
 
     # User-facing toggles
     skip_plus_one_dust: bool = True
+    skip_deck_cards: bool = True
     auto_confirm_dialog: bool = True
     confirm_dialog_action: str = "confirm"  # confirm | skip | ignore
     stop_on_class_switch: bool = True
     dry_run: bool = False
-    play_sound_on_finish: bool = True
-    auto_mini_mode: bool = True
     always_on_top: bool = True
-    auto_focus_hearthstone: bool = True
     save_debug_screenshots: bool = False
     tips_acknowledged: bool = False
     language: str = "zh_CN"
@@ -113,11 +123,8 @@ class AppConfig:
     class_switch_threshold: float = 8.0
 
     def reset_coordinates(self) -> None:
-        self.rel_card_top_left = list(DEFAULT_REL_POSITIONS["rel_card_top_left"])
-        self.rel_card_bottom_right = list(DEFAULT_REL_POSITIONS["rel_card_bottom_right"])
-        self.rel_blank = list(DEFAULT_REL_POSITIONS["rel_blank"])
-        self.rel_next_page = list(DEFAULT_REL_POSITIONS["rel_next_page"])
-        self.rel_class_bar = list(DEFAULT_REL_POSITIONS["rel_class_bar"])
+        for key, default_val in DEFAULT_REL_POSITIONS.items():
+            setattr(self, key, list(default_val))
 
     def apply_speed_preset(self, preset_key: str) -> None:
         preset = SPEED_PRESETS.get(preset_key)
@@ -225,13 +232,6 @@ def load_config(path: str | None = None) -> AppConfig:
         if key in valid_fields:
             default_val = getattr(cfg, key)
             setattr(cfg, key, _coerce_field_value(key, value, default_val))
-
-    # Migrate legacy default rel_blank that overlapped with the left "previous page" arrow
-    if (
-        abs(cfg.rel_blank[0] - _LEGACY_DEFAULT_REL_BLANK[0]) < 1e-6
-        and abs(cfg.rel_blank[1] - _LEGACY_DEFAULT_REL_BLANK[1]) < 1e-6
-    ):
-        cfg.rel_blank = list(DEFAULT_REL_POSITIONS["rel_blank"])
 
     # Backward compatibility: derive confirm_dialog_action from auto_confirm_dialog
     if "confirm_dialog_action" not in data:

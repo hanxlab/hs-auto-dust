@@ -167,18 +167,7 @@ class PreviewOverlay:
                 font=("Microsoft YaHei UI", 10, "bold"),
             )
 
-        # 4. Blank exit position
-        bx, by = layout["pos_blank"][0] - ox, layout["pos_blank"][1] - oy
-        canvas.create_oval(bx - 16, by - 16, bx + 16, by + 16, outline="#9ece6a", width=3)
-        canvas.create_text(
-            bx,
-            by - 28,
-            text="空白退出",
-            fill="#9ece6a",
-            font=("Microsoft YaHei UI", 10, "bold"),
-        )
-
-        # 5. Next page arrow position
+        # 4. Next page arrow position
         nx, ny = layout["pos_next_page"][0] - ox, layout["pos_next_page"][1] - oy
         canvas.create_oval(nx - 16, ny - 16, nx + 16, ny + 16, outline="#7dcfff", width=3)
         canvas.create_text(
