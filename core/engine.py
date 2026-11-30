@@ -14,19 +14,19 @@ import numpy as np
 import pyautogui
 
 from core.config import AppConfig
-from core.paths import get_logs_dir, resolve_template_path
+from core.paths import get_logs_dir, is_custom_template_active, resolve_template_path
 from core.vision import (
     compute_card_slots,
     compute_class_bar_change,
     detect_gift_card_red_notice,
     find_image_center,
-    find_image_center_full_res,
     get_button_visual_stats,
     get_class_bar_region,
     get_grid_region,
     grab_grayscale_array,
     grab_screen_region,
     load_template,
+    match_deck_warning_in_gray,
     read_card_dust_value,
     read_panel_total_dust,
     wait_for_any_image,
@@ -196,10 +196,10 @@ def resolve_layout_from_client_rect(cfg: AppConfig, client_rect: WindowRect) -> 
         cfg.rel_disenchant_btn, 0.16, 0.16, 0.11, 0.11, stage, client_rect
     )
     confirm_dialog_region = _make_stage_roi(
-        cfg.rel_confirm_btn, 0.20, 0.22, 0.18, 0.16, stage, client_rect
+        cfg.rel_confirm_btn, 0.20, 0.22, 0.18, 0.24, stage, client_rect
     )
     deck_warning_region = _make_stage_roi(
-        cfg.rel_deck_warning, 0.22, 0.22, 0.16, 0.16, stage, client_rect
+        cfg.rel_deck_warning, 0.22, 0.22, 0.34, 0.16, stage, client_rect
     )
     uncraftable_region = _make_stage_roi(
         cfg.rel_uncraftable, 0.24, 0.24, 0.12, 0.12, stage, client_rect
@@ -469,10 +469,14 @@ class AutoDustEngine:
             )
 
             deck_warning_img = None
+            deck_warning_wide_search = True
             if cfg.skip_deck_cards:
                 deck_warning_img = load_template(
                     resolve_template_path("deck_warning.png", cfg.language)
                 )
+                deck_warning_wide_search = is_custom_template_active(
+                    "deck_warning.png"
+                ) or is_custom_template_active("confirm.png")
                 if deck_warning_img is not None:
                     self._log("info", "已开启卡组白名单防误拆保护（检测到套牌使用警告将自动取消并跳过）。")
                 else:
@@ -961,31 +965,115 @@ class AutoDustEngine:
                             break
                         if confirm_pos is not None:
                             popup_settled = False
-                            # 白名单防误拆：确认前先在弹窗局部区域全分辨率检测“以下套牌将无法运作”警告文案
+                            settled_confirm_pos = None
+                            settled_confirm_scale = None
+                            # 白名单防误拆：通过连续帧差确认弹窗动画停稳后，复用清晰帧执行两阶段极速高准检测
                             if cfg.skip_deck_cards and deck_warning_img is not None:
-                                if self._interruptible_sleep(0.22):
+                                if self._interruptible_sleep(0.15):
                                     break
                                 popup_settled = True
+
+                                # 将搜索区下沿裁在确认按钮上沿之上，排除底部亮金按钮干扰亮字裁剪，
+                                # 上沿保留高弹窗空间，完整覆盖多套牌使用警告。
+                                est_btn_scale = float(confirm_scale or hit_confirm_scale or 1.0)
+                                btn_half_h = max(20, int(round(confirm_img.shape[0] * est_btn_scale * 0.55)))
+                                dw_left, dw_top, dw_w, dw_h = deck_warning_region
+                                dw_bottom = max(
+                                    dw_top + 60,
+                                    min(client_rect.bottom, int(confirm_pos[1]) - btn_half_h),
+                                )
+                                active_dw_region = (
+                                    dw_left,
+                                    dw_top,
+                                    dw_w,
+                                    max(1, dw_bottom - dw_top),
+                                )
+
+                                # 动态等待弹窗动画停稳：连续两帧像素平均差 < 1.2 即证明弹窗已完全静止
+                                prev_dw_frame = np.asarray(
+                                    grab_screen_region(active_dw_region).convert("L"),
+                                    dtype=np.uint8,
+                                )
+                                cur_dw_frame = prev_dw_frame
+                                popup_is_static = False
+                                for _wait_i in range(4):
+                                    if self._interruptible_sleep(0.055):
+                                        break
+                                    cur_dw_frame = np.asarray(
+                                        grab_screen_region(active_dw_region).convert("L"),
+                                        dtype=np.uint8,
+                                    )
+                                    frame_diff = float(
+                                        np.mean(
+                                            np.abs(
+                                                cur_dw_frame.astype(np.int16)
+                                                - prev_dw_frame.astype(np.int16)
+                                            )
+                                        )
+                                    )
+                                    if frame_diff < 1.2:
+                                        popup_is_static = True
+                                        break
+                                    prev_dw_frame = cur_dw_frame
+
+                                if self._stop_event.is_set():
+                                    break
+
                                 stage_scale = round(layout["stage"].height / 1440.0, 3)
                                 dw_conf = min(cfg.confidence, 0.72)
                                 dw_extra_scales = [
-                                    s for s in (hit_confirm_scale, confirm_scale, stage_scale) if s
+                                    s for s in (confirm_scale, hit_confirm_scale, stage_scale) if s
                                 ]
-                                dw_pos, dw_score, hit_dw_scale, _ = find_image_center_full_res(
-                                    deck_warning_img,
-                                    confidence=dw_conf,
-                                    region=deck_warning_region,
-                                    cached_scale=deck_warning_scale,
-                                    extra_scales=dw_extra_scales,
+
+                                dw_pos = None
+                                dw_score = 0.0
+                                hit_dw_scale = deck_warning_scale
+                                # 弹窗已确认静止时仅需 1 次检测；若极端卡顿仍在动则最多补复核 1 帧
+                                max_dw_checks = (
+                                    1
+                                    if (popup_is_static or confirm_action != "confirm")
+                                    else 2
                                 )
-                                if dw_pos is None and deck_warning_scale is not None:
-                                    dw_pos, dw_score, hit_dw_scale, _ = find_image_center_full_res(
+                                for dw_round in range(max_dw_checks):
+                                    if dw_round > 0:
+                                        if self._interruptible_sleep(0.12):
+                                            break
+                                        cur_dw_frame = np.asarray(
+                                            grab_screen_region(active_dw_region).convert("L"),
+                                            dtype=np.uint8,
+                                        )
+                                    use_cached = deck_warning_scale if dw_round == 0 else None
+                                    r_pos, r_score, r_scale = match_deck_warning_in_gray(
+                                        cur_dw_frame,
                                         deck_warning_img,
                                         confidence=dw_conf,
-                                        region=deck_warning_region,
-                                        cached_scale=None,
+                                        offset_x=active_dw_region[0],
+                                        offset_y=active_dw_region[1],
+                                        cached_scale=use_cached,
                                         extra_scales=dw_extra_scales,
+                                        wide_search=deck_warning_wide_search,
                                     )
+                                    if r_pos is None and use_cached is not None:
+                                        r_pos, r_score, r_scale = match_deck_warning_in_gray(
+                                            cur_dw_frame,
+                                            deck_warning_img,
+                                            confidence=dw_conf,
+                                            offset_x=active_dw_region[0],
+                                            offset_y=active_dw_region[1],
+                                            cached_scale=None,
+                                            extra_scales=dw_extra_scales,
+                                            wide_search=deck_warning_wide_search,
+                                        )
+                                    if r_score > dw_score:
+                                        dw_score = r_score
+                                    if r_pos is not None:
+                                        dw_pos = r_pos
+                                        dw_score = r_score
+                                        hit_dw_scale = r_scale
+                                        break
+
+                                if self._stop_event.is_set():
+                                    break
                                 if dw_pos is not None:
                                     deck_warning_scale = hit_dw_scale
                                     self._dismiss_confirm_dialog(
@@ -1002,6 +1090,20 @@ class AutoDustEngine:
                                         f"[白名单保护] 第 {slot_idx + 1} 格卡牌正在套牌中使用（相似度 {dw_score:.2f}），已自动取消并跳过。",
                                     )
                                     break
+                                elif (
+                                    cfg.save_debug_screenshots
+                                    and debug_shots_saved < max_debug_shots
+                                    and dw_score >= 0.45
+                                ):
+                                    saved = self._save_debug_capture(
+                                        active_dw_region, f"deck_warn_miss_slot{slot_idx + 1}"
+                                    )
+                                    if saved:
+                                        debug_shots_saved += 1
+                                        self._log(
+                                            "warn",
+                                            f"[调试] 二次确认未命中套牌警告（最高相似度 {dw_score:.2f}），已保存现场截图：{saved}",
+                                        )
 
                             if confirm_action == "ignore":
                                 stop_for_ignored_confirm = True
@@ -1015,7 +1117,7 @@ class AutoDustEngine:
                                     break
                                 self._dismiss_confirm_dialog(
                                     confirm_img=confirm_img,
-                                    confirm_scale=confirm_scale,
+                                    confirm_scale=settled_confirm_scale or confirm_scale,
                                     confidence=cfg.confidence,
                                     confirm_dialog_region=confirm_dialog_region,
                                 )
@@ -1030,24 +1132,25 @@ class AutoDustEngine:
                             else:
                                 # Wait for popup scale-in animation to finish, then re-locate
                                 # the settled Confirm button so we don't click a mid-animation offset.
-                                if not popup_settled and self._interruptible_sleep(0.25):
-                                    break
-                                settled_confirm_pos, settled_score, settled_scale, _ = find_image_center(
-                                    confirm_img,
-                                    confidence=cfg.confidence,
-                                    region=confirm_dialog_region,
-                                    cached_scale=confirm_scale,
-                                )
-                                if settled_confirm_pos is None and confirm_scale is not None:
-                                    settled_confirm_pos, settled_score, settled_scale, _ = find_image_center(
+                                if settled_confirm_pos is None:
+                                    if not popup_settled and self._interruptible_sleep(0.25):
+                                        break
+                                    settled_confirm_pos, _, settled_confirm_scale, _ = find_image_center(
                                         confirm_img,
                                         confidence=cfg.confidence,
                                         region=confirm_dialog_region,
-                                        cached_scale=None,
+                                        cached_scale=confirm_scale,
                                     )
+                                    if settled_confirm_pos is None and confirm_scale is not None:
+                                        settled_confirm_pos, _, settled_confirm_scale, _ = find_image_center(
+                                            confirm_img,
+                                            confidence=cfg.confidence,
+                                            region=confirm_dialog_region,
+                                            cached_scale=None,
+                                        )
                                 if settled_confirm_pos is not None:
                                     confirm_pos = settled_confirm_pos
-                                    confirm_scale = settled_scale
+                                    confirm_scale = settled_confirm_scale
                                 else:
                                     confirm_scale = hit_confirm_scale
 

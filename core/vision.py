@@ -340,6 +340,352 @@ def find_image_center_full_res(
     return best_pos, best_score, best_scale, screen_size
 
 
+def _trim_bright_text_band(template_gray: np.ndarray) -> np.ndarray:
+    """自动裁剪暗底亮字横幅模板的主文字行带，去除多余上下留白及底边杂点（如套牌名顶边）。"""
+    h, w = template_gray.shape[:2]
+    if h < 18 or w < 80:
+        return template_gray
+    median_bg = float(np.median(template_gray))
+    bright_thresh = max(145, int(round(median_bg + 65)))
+    row_bright_counts = (template_gray >= bright_thresh).sum(axis=1)
+    min_row_pixels = max(10, int(w * 0.03))
+    strong_rows = np.where(row_bright_counts >= min_row_pixels)[0]
+    if strong_rows.size < 8:
+        return template_gray
+
+    # 取最长的连续主文字行带，避免底部孤立亮点被纳入
+    splits = np.where(np.diff(strong_rows) > 3)[0] + 1
+    bands = np.split(strong_rows, splits)
+    main_band = max(bands, key=lambda b: int(b[-1] - b[0] + 1))
+    if main_band.size < 8:
+        return template_gray
+
+    r0 = max(0, int(main_band[0]) - 2)
+    r1 = min(h, int(main_band[-1]) + 3)
+    if (r1 - r0) < 12 or (r1 - r0) >= h:
+        return template_gray
+    return template_gray[r0:r1, :]
+
+
+def _crop_bright_text_bbox(
+    screen_gray: np.ndarray,
+    template_gray: np.ndarray,
+    pad_x: int = 24,
+    pad_y: int = 16,
+) -> tuple[np.ndarray, int, int]:
+    """当模板为暗底亮字时，裁剪掉 ROI 四周纯暗无字背景，大幅缩小模板匹配面积。"""
+    # 仅对明确的暗底亮字模板启用，避免用户自定义非暗底模板被误裁
+    if float(np.percentile(template_gray, 95)) - float(np.median(template_gray)) < 60.0:
+        return screen_gray, 0, 0
+    h, w = screen_gray.shape[:2]
+    if h < 40 or w < 100:
+        return screen_gray, 0, 0
+    med = float(np.median(screen_gray))
+    thresh = max(135, min(210, int(round(med + 55))))
+    bright = screen_gray >= thresh
+    min_row_px = max(6, int(w * 0.01))
+    row_has = np.where(bright.sum(axis=1) >= min_row_px)[0]
+    col_has = np.where(bright.sum(axis=0) >= 3)[0]
+    if row_has.size < 4 or col_has.size < 20:
+        return screen_gray, 0, 0
+    y0 = max(0, int(row_has[0]) - pad_y)
+    y1 = min(h, int(row_has[-1]) + 1 + pad_y)
+    x0 = max(0, int(col_has[0]) - pad_x)
+    x1 = min(w, int(col_has[-1]) + 1 + pad_x)
+    return screen_gray[y0:y1, x0:x1], x0, y0
+
+
+def _build_deck_warning_coarse_scales(
+    cached_scale: float | None,
+    extra_scales: list[float] | None,
+    wide_search: bool = True,
+) -> tuple[list[float], int]:
+    """构建 0.5x 粗筛尺度列表，返回 (scales, priority_count)。
+
+    由于第二阶段会在候选尺度周围按 ±1.5%/±3% 全分辨率精搜，
+    第一阶段粗筛只需 4% 步长即可保证任意真实缩放距精搜网格 <= 0.75%。
+    """
+    scales: list[float] = []
+    seen: set[float] = set()
+
+    def _add(val: float | None) -> None:
+        if val is None or val <= 0.30 or val > 2.2:
+            return
+        r = round(float(val), 3)
+        if r not in seen:
+            seen.add(r)
+            scales.append(r)
+
+    if cached_scale is not None:
+        for mult in (1.0, 0.96, 1.04):
+            _add(cached_scale * mult)
+        return scales, len(scales)
+
+    bases: list[float] = []
+    for b in extra_scales or []:
+        if b and 0.30 < b <= 2.2:
+            r = round(float(b), 3)
+            if all(abs(r - prev) > 0.015 for prev in bases):
+                bases.append(r)
+    if all(abs(1.0 - prev) > 0.015 for prev in bases):
+        bases.append(1.0)
+
+    for b in bases:
+        _add(b)
+    for mult in (0.96, 1.04, 0.92, 1.08, 0.88, 1.12):
+        for b in bases:
+            _add(b * mult)
+    priority_count = len(scales)
+
+    if wide_search:
+        for i in range(26):  # 0.50 ~ 1.50, step 0.04
+            s = round(0.50 + i * 0.04, 2)
+            if all(abs(s - prev) > 0.018 for prev in scales):
+                _add(s)
+    return scales, priority_count
+
+
+def _match_in_local_box(
+    screen_gray: np.ndarray,
+    tpl: np.ndarray,
+    exp_x: int,
+    exp_y: int,
+    pad_x: int,
+    pad_y: int,
+) -> tuple[float, tuple[int, int]]:
+    """在期望左上角 (exp_x, exp_y) 周围局部窗口内匹配模板，返回 (score, (hit_x, hit_y))。"""
+    sh, sw = screen_gray.shape[:2]
+    th, tw = tpl.shape[:2]
+    x0 = max(0, exp_x - pad_x)
+    y0 = max(0, exp_y - pad_y)
+    x1 = min(sw, exp_x + tw + pad_x)
+    y1 = min(sh, exp_y + th + pad_y)
+    if (x1 - x0) < tw or (y1 - y0) < th:
+        return 0.0, (exp_x, exp_y)
+    roi = screen_gray[y0:y1, x0:x1]
+    res = cv2.matchTemplate(roi, tpl, cv2.TM_CCOEFF_NORMED)
+    _, max_val, _, max_loc = cv2.minMaxLoc(res)
+    return float(max_val), (x0 + int(max_loc[0]), y0 + int(max_loc[1]))
+
+
+def match_deck_warning_in_gray(
+    screen_gray: np.ndarray,
+    template_gray: np.ndarray,
+    confidence: float,
+    offset_x: int = 0,
+    offset_y: int = 0,
+    cached_scale: float | None = None,
+    extra_scales: list[float] | None = None,
+    wide_search: bool = True,
+) -> tuple[tuple[int, int] | None, float, float]:
+    """两阶段极速高准套牌使用警告检测（亮字裁剪 + 0.5x 分段粗筛 + 全分辨率局部精核）。
+
+    - 阶段 1：裁掉纯暗背景后降采样 0.5x，以短段模板高速筛选可能位置与尺度（非套牌卡仅耗时 ~5~20ms）。
+    - 阶段 2：仅对 Top-3 候选在极小局部窗口内执行全分辨率 ±1.5%/±3% 细步长 3 段几何一致性与整图核验，
+      兼顾抗缩放高精度与极低延迟。
+    """
+    trimmed = _trim_bright_text_band(template_gray)
+    orig_h, orig_w = trimmed.shape[:2]
+    cropped, bx0, by0 = _crop_bright_text_bbox(screen_gray, trimmed)
+    sh, sw = cropped.shape[:2]
+    if sh < 10 or sw < 24:
+        return None, 0.0, cached_scale if cached_scale is not None else 1.0
+
+    coarse_scales, priority_count = _build_deck_warning_coarse_scales(
+        cached_scale, extra_scales, wide_search=wide_search
+    )
+    sm_w = max(1, int(round(sw * DOWNSCALE)))
+    sm_h = max(1, int(round(sh * DOWNSCALE)))
+    screen_small = cv2.resize(cropped, (sm_w, sm_h), interpolation=cv2.INTER_AREA)
+
+    use_segments = (orig_w >= 120) and (orig_w / float(max(1, orig_h)) >= 3.5)
+    seg_specs: list[tuple[int, np.ndarray]] = []
+    if use_segments:
+        c0_end = int(round(orig_w * 0.36))
+        c1_start = int(round(orig_w * 0.33))
+        c1_end = int(round(orig_w * 0.69))
+        c2_start = int(round(orig_w * 0.64))
+        seg_specs = [
+            (0, trimmed[:, 0:c0_end]),
+            (c1_start, trimmed[:, c1_start:c1_end]),
+            (c2_start, trimmed[:, c2_start:orig_w]),
+        ]
+
+    seg_conf = min(float(confidence), 0.72)
+    coarse_gate = 0.40
+
+    # ---- Stage 1: 0.5x 降采样快速粗筛 ----
+    # (coarse_score, scale, anchor_idx, est_x0_in_cropped, est_y0_in_cropped)
+    candidates: list[tuple[float, float, int, int, int]] = []
+    for idx_s, s in enumerate(coarse_scales):
+        th_s = max(1, int(round(orig_h * s * DOWNSCALE)))
+        if th_s < 5 or th_s > sm_h:
+            continue
+
+        if not use_segments:
+            tw_s = max(1, int(round(orig_w * s * DOWNSCALE)))
+            if tw_s < 8 or tw_s > sm_w:
+                continue
+            tpl_s = cv2.resize(trimmed, (tw_s, th_s), interpolation=cv2.INTER_AREA)
+            res = cv2.matchTemplate(screen_small, tpl_s, cv2.TM_CCOEFF_NORMED)
+            _, val, _, loc = cv2.minMaxLoc(res)
+            if val >= coarse_gate:
+                candidates.append(
+                    (
+                        float(val),
+                        s,
+                        -1,
+                        int(round(loc[0] / DOWNSCALE)),
+                        int(round(loc[1] / DOWNSCALE)),
+                    )
+                )
+                if val >= 0.74 and idx_s < priority_count:
+                    break
+            continue
+
+        # 优先尺度同时用中段(1)和尾段(2)锚定；非优先宽尺度只用中段(1)进一步提速
+        anchor_indices = (1, 2) if idx_s < priority_count else (1,)
+        strong_hit = False
+        for a_idx in anchor_indices:
+            off_x, s_img = seg_specs[a_idx]
+            tw_s = max(1, int(round(s_img.shape[1] * s * DOWNSCALE)))
+            if tw_s < 8 or tw_s > sm_w:
+                continue
+            stpl = cv2.resize(s_img, (tw_s, th_s), interpolation=cv2.INTER_AREA)
+            res = cv2.matchTemplate(screen_small, stpl, cv2.TM_CCOEFF_NORMED)
+            _, val, _, loc = cv2.minMaxLoc(res)
+            if val >= coarse_gate:
+                est_x0 = int(round(loc[0] / DOWNSCALE - off_x * s))
+                est_y0 = int(round(loc[1] / DOWNSCALE))
+                candidates.append((float(val), s, a_idx, est_x0, est_y0))
+                if val >= 0.72 and idx_s < priority_count:
+                    strong_hit = True
+                    break
+        if strong_hit:
+            break
+
+    if not candidates:
+        return None, 0.0, cached_scale if cached_scale is not None else 1.0
+
+    # ---- Stage 2: 仅对 Top-3 去重候选在全分辨率小局部窗口内精核 ----
+    candidates.sort(key=lambda c: c[0], reverse=True)
+    top_cands: list[tuple[float, float, int, int, int]] = []
+    for cand in candidates:
+        if all(
+            abs(cand[1] - prev[1]) > 0.025 or abs(cand[4] - prev[4]) > 24
+            for prev in top_cands
+        ):
+            top_cands.append(cand)
+        if len(top_cands) >= 3:
+            break
+
+    best_score = 0.0
+    best_pos: tuple[int, int] | None = None
+    best_scale = cached_scale if cached_scale is not None else 1.0
+
+    for _cval, base_s, a_idx, est_x0, est_y0 in top_cands:
+        for mult in (1.0, 0.985, 1.015, 0.97, 1.03):
+            s = round(base_s * mult, 4)
+            tw = max(1, int(round(orig_w * s)))
+            th = max(1, int(round(orig_h * s)))
+            if sh < th or sw < tw or tw < 16 or th < 8:
+                continue
+
+            pad_x = max(24, int(round(tw * 0.08)))
+            pad_y = max(16, int(round(th * 0.70)))
+
+            if not use_segments:
+                full_tpl = cv2.resize(trimmed, (tw, th), interpolation=cv2.INTER_AREA)
+                full_sc, full_loc = _match_in_local_box(
+                    cropped, full_tpl, est_x0, est_y0, pad_x, pad_y
+                )
+                if full_sc > best_score:
+                    best_score = full_sc
+                    best_scale = s
+                if full_sc >= confidence:
+                    cx = offset_x + bx0 + int(round(full_loc[0] + tw / 2.0))
+                    cy = offset_y + by0 + int(round(full_loc[1] + th / 2.0))
+                    return (cx, cy), best_score, s
+                continue
+
+            a_off, a_img = seg_specs[a_idx]
+            a_tw = max(1, int(round(a_img.shape[1] * s)))
+            if sh < th or sw < a_tw or a_tw < 12:
+                continue
+            a_tpl = cv2.resize(a_img, (a_tw, th), interpolation=cv2.INTER_AREA)
+            sc_a, loc_a = _match_in_local_box(
+                cropped, a_tpl, est_x0 + int(round(a_off * s)), est_y0, pad_x, pad_y
+            )
+            ref_x0 = loc_a[0] - int(round(a_off * s))
+            ref_y0 = loc_a[1]
+
+            tpad_x = max(14, int(round(a_tw * 0.16)))
+            tpad_y = max(10, int(round(th * 0.45)))
+
+            seg_scores = [0.0, 0.0, 0.0]
+            seg_scores[a_idx] = sc_a
+            for oi in (0, 1, 2):
+                if oi == a_idx:
+                    continue
+                o_off, o_img = seg_specs[oi]
+                o_tw = max(1, int(round(o_img.shape[1] * s)))
+                if sw < o_tw or o_tw < 12:
+                    continue
+                o_tpl = cv2.resize(o_img, (o_tw, th), interpolation=cv2.INTER_AREA)
+                seg_scores[oi], _ = _match_in_local_box(
+                    cropped, o_tpl, ref_x0 + int(round(o_off * s)), ref_y0, tpad_x, tpad_y
+                )
+
+            full_tpl = cv2.resize(trimmed, (tw, th), interpolation=cv2.INTER_AREA)
+            full_sc, full_loc = _match_in_local_box(
+                cropped, full_tpl, ref_x0, ref_y0, tpad_x, tpad_y
+            )
+
+            hit_indices = [i for i, sc in enumerate(seg_scores) if sc >= seg_conf]
+            seg_pair_hit = len(hit_indices) >= 2 and (1 in hit_indices or 2 in hit_indices)
+            combined_score = max(full_sc, sorted(seg_scores, reverse=True)[1])
+
+            if combined_score > best_score:
+                best_score = combined_score
+                best_scale = s
+
+            if full_sc >= confidence or seg_pair_hit:
+                hx = (full_loc[0] if full_sc >= confidence else ref_x0) + bx0
+                hy = (full_loc[1] if full_sc >= confidence else ref_y0) + by0
+                cx = offset_x + int(round(hx + tw / 2.0))
+                cy = offset_y + int(round(hy + th / 2.0))
+                return (cx, cy), max(best_score, combined_score), s
+
+    return best_pos, best_score, best_scale
+
+
+def detect_deck_warning(
+    template_gray: np.ndarray,
+    confidence: float,
+    region: tuple[int, int, int, int] | None = None,
+    cached_scale: float | None = None,
+    exclude_rect: tuple[int, int, int, int] | None = None,
+    extra_scales: list[float] | None = None,
+    wide_search: bool = True,
+):
+    """截取局部区域并执行两阶段极速抗缩放套牌使用警告检测，返回 (pos, score, scale, screen_size)。"""
+    captured = _grab_gray_and_downscaled(region=region, exclude_rect=exclude_rect)
+    if captured is None:
+        return None, 0.0, cached_scale, (0, 0)
+    screen_gray, _screen_small, offset_x, offset_y, screen_size = captured
+    best_pos, best_score, best_scale = match_deck_warning_in_gray(
+        screen_gray,
+        template_gray,
+        confidence=confidence,
+        offset_x=offset_x,
+        offset_y=offset_y,
+        cached_scale=cached_scale,
+        extra_scales=extra_scales,
+        wide_search=wide_search,
+    )
+    return best_pos, best_score, best_scale, screen_size
+
+
 def detect_gift_card_red_notice(
     flavor_region: tuple[int, int, int, int],
 ) -> tuple[bool, float]:

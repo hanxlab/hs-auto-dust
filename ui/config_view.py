@@ -18,7 +18,7 @@ from core.paths import (
     save_custom_template_from_image,
 )
 from core.engine import resolve_layout_from_client_rect
-from core.vision import find_image_center, find_image_center_full_res, load_template
+from core.vision import detect_deck_warning, find_image_center, load_template
 from core.window import compute_virtual_stage, find_hearthstone_window, screen_to_rel
 from ui.overlay import MatchHighlightOverlay
 from ui.snip_tool import ScreenSnipOverlay
@@ -827,7 +827,7 @@ class ConfigTabView(tk.Frame):
 
         if filename == "deck_warning.png":
             threshold = min(self._cfg.confidence, 0.72)
-            pos, score, best_scale, _ = find_image_center_full_res(
+            pos, score, best_scale, _ = detect_deck_warning(
                 tpl,
                 confidence=threshold,
                 region=search_roi,
