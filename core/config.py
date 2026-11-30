@@ -239,6 +239,8 @@ def load_config(path: str | None = None) -> AppConfig:
     elif cfg.confirm_dialog_action not in CONFIRM_ACTIONS:
         cfg.confirm_dialog_action = "confirm"
     cfg.auto_confirm_dialog = cfg.confirm_dialog_action == "confirm"
+    # 始终使用内置默认识别相似度阈值，避免历史配置中手动调偏的值导致保护提示漏检
+    cfg.confidence = AppConfig.confidence
     return cfg
 
 

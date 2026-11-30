@@ -119,8 +119,6 @@ class ConfigTabView(tk.Frame):
         self.refresh_from_config()
 
     def _init_vars(self) -> None:
-        self.var_confidence = tk.DoubleVar(value=self._cfg.confidence)
-        self.var_conf_text = tk.StringVar(value=f"{self._cfg.confidence:.2f}")
         self.var_countdown = tk.StringVar(value=f"{self._cfg.countdown_seconds:g}")
         self.var_disenchant_timeout = tk.StringVar(value=f"{self._cfg.disenchant_wait_timeout:g}")
         self.var_confirm_timeout = tk.StringVar(value=f"{self._cfg.confirm_wait_timeout:g}")
@@ -237,13 +235,13 @@ class ConfigTabView(tk.Frame):
         for filename, title, desc in TEMPLATE_SPECS:
             self._build_template_card(body, filename, title, desc)
 
-        # ─── Section 2: Speed, Confidence & Advanced Tuning ───────────
+        # ─── Section 2: Speed & Advanced Tuning ───────────────────────
         adv_card = tk.Frame(body, bg=BG_CARD, padx=12, pady=12)
         adv_card.pack(fill="x", pady=(4, 10))
 
         tk.Label(
             adv_card,
-            text="识别阈值与速度档位",
+            text="速度档位与高级参数",
             bg=BG_CARD,
             fg=ACCENT_BLUE,
             font=(FONT_FAMILY, 10, "bold"),
@@ -252,7 +250,7 @@ class ConfigTabView(tk.Frame):
 
         # Speed Presets Row
         preset_row = tk.Frame(adv_card, bg=BG_CARD)
-        preset_row.pack(fill="x", pady=(0, 10))
+        preset_row.pack(fill="x", pady=(0, 4))
         tk.Label(
             preset_row,
             text="速度档位：",
@@ -280,54 +278,6 @@ class ConfigTabView(tk.Frame):
                 pady=4,
                 cursor="hand2",
             ).pack(side="left", padx=(0, 6))
-
-        # Confidence Slider
-        conf_row = tk.Frame(adv_card, bg=BG_CARD)
-        conf_row.pack(fill="x", pady=(0, 4))
-        tk.Label(
-            conf_row,
-            text="识别相似度阈值：",
-            bg=BG_CARD,
-            fg=FG_TEXT,
-            font=(FONT_FAMILY, 9),
-        ).pack(side="left")
-
-        tk.Label(
-            conf_row,
-            textvariable=self.var_conf_text,
-            bg=BG_INPUT,
-            fg=ACCENT_GOLD,
-            font=(FONT_MONO, 9, "bold"),
-            width=5,
-            pady=2,
-        ).pack(side="right")
-
-        conf_scale = tk.Scale(
-            conf_row,
-            from_=0.50,
-            to=0.95,
-            resolution=0.01,
-            orient="horizontal",
-            variable=self.var_confidence,
-            command=self._on_conf_slide,
-            showvalue=False,
-            bg=BG_CARD,
-            fg=FG_TEXT,
-            troughcolor=BG_INPUT,
-            activebackground=ACCENT_GOLD,
-            highlightthickness=0,
-            bd=0,
-        )
-        conf_scale.pack(side="right", padx=(8, 8), fill="x", expand=True)
-
-        tk.Label(
-            adv_card,
-            text="提示：默认 0.75；常误识别调高，常漏识别调低或替换上方模板。",
-            bg=BG_CARD,
-            fg=FG_MUTED,
-            font=(FONT_FAMILY, 8),
-            anchor="w",
-        ).pack(fill="x", pady=(0, 2))
 
         # Fine-tuning details (always expanded)
         self._adv_detail_frame = tk.Frame(adv_card, bg=BG_CARD)
@@ -615,8 +565,6 @@ class ConfigTabView(tk.Frame):
         )
 
     def refresh_from_config(self) -> None:
-        self.var_confidence.set(self._cfg.confidence)
-        self.var_conf_text.set(f"{self._cfg.confidence:.2f}")
         self.var_countdown.set(f"{self._cfg.countdown_seconds:g}")
         self.var_disenchant_timeout.set(f"{self._cfg.disenchant_wait_timeout:g}")
         self.var_confirm_timeout.set(f"{self._cfg.confirm_wait_timeout:g}")
@@ -866,7 +814,7 @@ class ConfigTabView(tk.Frame):
         else:
             self._set_tpl_status(
                 filename,
-                f"❌ 未匹配到（最高相似度 {score:.2f} < 阈值 {threshold:.2f}）。请确保炉石正显示该按钮，或尝试替换截图/调低阈值。",
+                f"❌ 未匹配到（最高相似度 {score:.2f} < 阈值 {threshold:.2f}）。请确保炉石正显示对应画面，或点「框选并校准」重新截取模板。",
                 ACCENT_RED,
             )
             self._on_log("warn", f"[识别测试] {title} 未命中，最高相似度 {score:.2f} < {threshold:.2f}")
@@ -886,15 +834,6 @@ class ConfigTabView(tk.Frame):
                 if lbl.winfo_ismapped():
                     lbl.pack_forget()
             self._scroller._update_scrollregion()
-
-    def _on_conf_slide(self, value: str) -> None:
-        try:
-            v = round(float(value), 2)
-            self.var_conf_text.set(f"{v:.2f}")
-            self._cfg.confidence = v
-            self._on_config_changed()
-        except Exception:
-            pass
 
     def _apply_speed_preset(self, preset_key: str) -> None:
         self._cfg.apply_speed_preset(preset_key)
@@ -916,7 +855,6 @@ class ConfigTabView(tk.Frame):
             return fallback
 
     def _save_advanced_fields(self) -> None:
-        self._cfg.confidence = round(float(self.var_confidence.get()), 2)
         self._cfg.countdown_seconds = self._parse_float(
             self.var_countdown, self._cfg.countdown_seconds, 1.0, 15.0
         )
@@ -949,7 +887,7 @@ class ConfigTabView(tk.Frame):
 
     def _save_advanced_fields_explicit(self) -> None:
         self._save_advanced_fields()
-        self._on_log("success", "高级识别与速度配置已保存。")
+        self._on_log("success", "速度与高级配置已保存。")
         messagebox.showinfo("保存成功", "高级配置已保存并立即生效。", parent=self._root)
 
     def _confirm_reset_all(self) -> None:
