@@ -18,7 +18,7 @@ from core.paths import (
     save_custom_template_from_image,
 )
 from core.engine import resolve_layout_from_client_rect
-from core.vision import detect_deck_warning, find_image_center, load_template
+from core.vision import build_stage_scales, detect_deck_warning, find_image_center, load_template
 from core.window import compute_virtual_stage, find_hearthstone_window, screen_to_rel
 from ui.overlay import MatchHighlightOverlay
 from ui.snip_tool import ScreenSnipOverlay
@@ -762,7 +762,9 @@ class ConfigTabView(tk.Frame):
         self_rect = self._get_self_window_rect()
         threshold = self._cfg.confidence
         layout = resolve_layout_from_client_rect(self._cfg, client_rect)
-        stage_scale = round(layout["stage"].height / 1440.0, 3)
+        stage_scales = build_stage_scales(
+            layout["stage"].height, prefer_native=is_custom_template_active(filename)
+        )
 
         roi_map = {
             "disenchant.png": layout["disenchant_region"],
@@ -780,7 +782,7 @@ class ConfigTabView(tk.Frame):
                 confidence=threshold,
                 region=search_roi,
                 exclude_rect=self_rect,
-                extra_scales=[stage_scale],
+                extra_scales=stage_scales,
             )
         else:
             pos, score, best_scale, _ = find_image_center(
@@ -788,7 +790,7 @@ class ConfigTabView(tk.Frame):
                 confidence=threshold,
                 region=search_roi,
                 exclude_rect=self_rect,
-                extra_scales=[stage_scale],
+                extra_scales=stage_scales,
             )
 
         if pos is not None:

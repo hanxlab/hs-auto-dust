@@ -15,10 +15,43 @@ from core.window import WindowRect, get_virtual_screen_rect
 MATCH_SCALES = [1.0, 0.75, 0.5, 1.25, 1.33, 1.5, 0.8, 0.67, 0.9, 1.1, 1.2, 1.4]
 DOWNSCALE = 0.5
 
+# 内置模板实际截取自 2560×1351 窗口化参考框（16:9 居中高度 1351px），
+# 兼容历史 1440px 参考高度及用户自定义同分辨率模板 (1.0)。
+BUILTIN_TEMPLATE_REF_HEIGHTS = (1351.0, 1440.0)
+
 # Valid single-card disenchant dust values in Hearthstone (normal, golden, full-refund, gift)
 VALID_CARD_DUST_VALUES = frozenset({1, 5, 20, 40, 50, 100, 400, 800, 1600, 3200})
 
 _DIGIT_TEMPLATES_CACHE: dict[str, np.ndarray] | None = None
+
+
+def build_stage_scales(
+    stage_height: int,
+    *,
+    prefer_native: bool = False,
+    hint_scales: list[float | None] | None = None,
+) -> list[float]:
+    """根据当前游戏参考框高度生成优先尝试的精确缩放倍率列表（自动去重）。"""
+    raw: list[float] = []
+    for hs in hint_scales or []:
+        if hs is not None:
+            raw.append(float(hs))
+    if prefer_native:
+        raw.append(1.0)
+    if stage_height and stage_height > 0:
+        for ref_h in BUILTIN_TEMPLATE_REF_HEIGHTS:
+            raw.append(stage_height / ref_h)
+    if not prefer_native:
+        raw.append(1.0)
+
+    scales: list[float] = []
+    for val in raw:
+        if val < 0.25 or val > 2.5:
+            continue
+        r = round(val, 3)
+        if all(abs(r - prev) > 0.008 for prev in scales):
+            scales.append(r)
+    return scales
 
 
 def load_template(path: str | None) -> np.ndarray | None:
@@ -150,9 +183,14 @@ def _grab_gray_and_downscaled(
         if rx1 > rx0 and ry1 > ry0:
             screen_gray[ry0:ry1, rx0:rx1] = 0
 
-    small_w = max(1, int(round(sw * DOWNSCALE)))
-    small_h = max(1, int(round(sh * DOWNSCALE)))
-    screen_small = cv2.resize(screen_gray, (small_w, small_h), interpolation=cv2.INTER_AREA)
+    # 奇数尺寸按 0.5x 缩放会引入非整数比例模糊；裁去末尾 1px 以保证精确 2:1 像素聚合
+    even_w = sw - (sw & 1) if sw >= 2 else sw
+    even_h = sh - (sh & 1) if sh >= 2 else sh
+    small_w = max(1, even_w // 2 if sw >= 2 else 1)
+    small_h = max(1, even_h // 2 if sh >= 2 else 1)
+    screen_small = cv2.resize(
+        screen_gray[:even_h, :even_w], (small_w, small_h), interpolation=cv2.INTER_AREA
+    )
     return screen_gray, screen_small, offset_x, offset_y, (sw, sh)
 
 
@@ -176,29 +214,40 @@ def _verify_match_full_res(
     offset_x: int,
     offset_y: int,
     pad: int = 16,
-) -> float:
-    """在全分辨率灰度图的命中位置局部窗口内二次匹配，过滤降采样小模板带来的文本横幅误识别。"""
+) -> tuple[float, float]:
+    """在全分辨率灰度图的命中位置局部窗口内二次匹配并微调缩放，过滤降采样小模板误识别并消除分辨率微小偏差。"""
     sh, sw = screen_gray.shape[:2]
     orig_h, orig_w = template_gray.shape[:2]
-    tw = max(1, int(round(orig_w * scale)))
-    th = max(1, int(round(orig_h * scale)))
-    if sh < th or sw < tw or tw < 12 or th < 12:
-        return 0.0
-
     rel_cx = center_pos[0] - offset_x
     rel_cy = center_pos[1] - offset_y
-    x0 = max(0, int(round(rel_cx - tw / 2.0)) - pad)
-    y0 = max(0, int(round(rel_cy - th / 2.0)) - pad)
-    x1 = min(sw, int(round(rel_cx + tw / 2.0)) + pad)
-    y1 = min(sh, int(round(rel_cy + th / 2.0)) + pad)
-    if (x1 - x0) < tw or (y1 - y0) < th:
-        return 0.0
 
-    roi = screen_gray[y0:y1, x0:x1]
-    tpl = cv2.resize(template_gray, (tw, th), interpolation=cv2.INTER_AREA)
-    res = cv2.matchTemplate(roi, tpl, cv2.TM_CCOEFF_NORMED)
-    _, max_val, _, _ = cv2.minMaxLoc(res)
-    return float(max_val)
+    best_score = 0.0
+    best_scale = float(scale)
+    for mult in (1.0, 0.98, 1.02, 0.96, 1.04):
+        s = round(float(scale) * mult, 4)
+        tw = max(1, int(round(orig_w * s)))
+        th = max(1, int(round(orig_h * s)))
+        if sh < th or sw < tw or tw < 12 or th < 12:
+            continue
+
+        x0 = max(0, int(round(rel_cx - tw / 2.0)) - pad)
+        y0 = max(0, int(round(rel_cy - th / 2.0)) - pad)
+        x1 = min(sw, int(round(rel_cx + tw / 2.0)) + pad)
+        y1 = min(sh, int(round(rel_cy + th / 2.0)) + pad)
+        if (x1 - x0) < tw or (y1 - y0) < th:
+            continue
+
+        roi = screen_gray[y0:y1, x0:x1]
+        tpl = cv2.resize(template_gray, (tw, th), interpolation=cv2.INTER_AREA)
+        res = cv2.matchTemplate(roi, tpl, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, _ = cv2.minMaxLoc(res)
+        val = float(max_val)
+        if val > best_score:
+            best_score = val
+            best_scale = s
+            if best_score >= 0.92:
+                break
+    return best_score, best_scale
 
 
 def _match_template_in_small_screen(
@@ -761,6 +810,73 @@ def detect_gift_card_red_notice(
     return True, ratio
 
 
+def _match_priority_scales_full_res(
+    screen_gray: np.ndarray,
+    template_gray: np.ndarray,
+    full_conf: float,
+    offset_x: int,
+    offset_y: int,
+    priority_scales: list[float],
+    sub_region: tuple[int, int, int, int] | None = None,
+) -> tuple[tuple[int, int] | None, float, float]:
+    """在局部子区域内直接以全分辨率匹配优先尺度，彻底避免小字横幅在 0.5x 降采样下的奇偶像素相位失真。"""
+    sh, sw = screen_gray.shape[:2]
+    target_gray = screen_gray
+    target_ox, target_oy = offset_x, offset_y
+    if sub_region is not None:
+        sx, sy, sw_r, sh_r = sub_region
+        fx0 = max(0, int(sx - offset_x))
+        fy0 = max(0, int(sy - offset_y))
+        fx1 = min(sw, int(sx + sw_r - offset_x))
+        fy1 = min(sh, int(sy + sh_r - offset_y))
+        if fx1 <= fx0 or fy1 <= fy0:
+            return None, 0.0, priority_scales[0] if priority_scales else 1.0
+        target_gray = screen_gray[fy0:fy1, fx0:fx1]
+        target_ox = offset_x + fx0
+        target_oy = offset_y + fy0
+
+    th_roi, tw_roi = target_gray.shape[:2]
+    orig_h, orig_w = template_gray.shape[:2]
+    refine_gate = max(0.56, full_conf - 0.24)
+    best_score = 0.0
+    best_scale = priority_scales[0] if priority_scales else 1.0
+
+    for scale in priority_scales:
+        tw = max(1, int(round(orig_w * scale)))
+        th = max(1, int(round(orig_h * scale)))
+        if th_roi < th or tw_roi < tw or tw < 12 or th < 10:
+            continue
+        tpl = cv2.resize(template_gray, (tw, th), interpolation=cv2.INTER_AREA)
+        res = cv2.matchTemplate(target_gray, tpl, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, max_loc = cv2.minMaxLoc(res)
+        val = float(max_val)
+        if val > best_score:
+            best_score = val
+            best_scale = scale
+        if val >= refine_gate:
+            cx = target_ox + int(round(max_loc[0] + tw / 2.0))
+            cy = target_oy + int(round(max_loc[1] + th / 2.0))
+            if val >= 0.92:
+                return (cx, cy), val, scale
+            ref_score, ref_scale = _verify_match_full_res(
+                screen_gray,
+                template_gray,
+                (cx, cy),
+                scale,
+                offset_x=offset_x,
+                offset_y=offset_y,
+            )
+            final_score = max(val, ref_score)
+            final_scale = ref_scale if ref_score >= val else scale
+            if final_score > best_score:
+                best_score = final_score
+                best_scale = final_scale
+            if final_score >= full_conf:
+                return (cx, cy), final_score, final_scale
+
+    return None, best_score, best_scale
+
+
 def wait_for_any_image(
     templates: list[tuple[str, np.ndarray, float | None]],
     timeout: float,
@@ -775,8 +891,9 @@ def wait_for_any_image(
     per_template_options 可按模板名单独覆盖:
       - confidence: 单独的粗匹配阈值
       - region: 仅在指定屏幕子区域 (left, top, width, height) 内搜索
-      - verify_full_res: 命中后在同一帧全分辨率图像上做局部二次核验
+      - verify_full_res: 命中后在同一帧全分辨率图像上做局部二次核验（含微调缩放）
       - full_res_confidence: 全分辨率核验阈值（默认同 confidence）
+      - extra_scales: 优先尝试的缩放倍率列表
 
     返回: (hit_name, pos, hit_score, hit_scale, screen_size, best_scores)
     未命中时 hit_name 和 pos 均为 None，best_scores 记录各模板在等待期间的最高相似度。
@@ -785,9 +902,29 @@ def wait_for_any_image(
     best_scores: dict[str, float] = {name: 0.0 for name, _, _ in templates}
     last_size = (0, 0)
     opts_map = per_template_options or {}
+
+    # 若所有模板都限定了子区域，仅截取它们的并集框，避免每帧抓取并缩放整块游戏窗口
+    capture_region = region
+    if templates:
+        sub_regions = [
+            (opts_map.get(name) or {}).get("region") for name, _, _ in templates
+        ]
+        if all(r is not None for r in sub_regions):
+            u_left = min(int(r[0]) for r in sub_regions)
+            u_top = min(int(r[1]) for r in sub_regions)
+            u_right = max(int(r[0]) + int(r[2]) for r in sub_regions)
+            u_bottom = max(int(r[1]) + int(r[3]) for r in sub_regions)
+            if region is not None:
+                u_left = max(u_left, int(region[0]))
+                u_top = max(u_top, int(region[1]))
+                u_right = min(u_right, int(region[0]) + int(region[2]))
+                u_bottom = min(u_bottom, int(region[1]) + int(region[3]))
+            if u_right > u_left and u_bottom > u_top:
+                capture_region = (u_left, u_top, u_right - u_left, u_bottom - u_top)
+
     while not stop_event.is_set():
         remaining = deadline - time.monotonic()
-        captured = _grab_gray_and_downscaled(region=region)
+        captured = _grab_gray_and_downscaled(region=capture_region)
         if captured is not None:
             screen_gray, screen_small, offset_x, offset_y, screen_size = captured
             last_size = screen_size
@@ -796,6 +933,32 @@ def wait_for_any_image(
                 opts = opts_map.get(name) or {}
                 tpl_conf = float(opts.get("confidence", confidence))
                 sub_region = opts.get("region")
+                extra_scales = opts.get("extra_scales")
+
+                if opts.get("verify_full_res"):
+                    full_conf = float(opts.get("full_res_confidence", tpl_conf))
+                    priority_scales = (
+                        [cached_scale]
+                        if cached_scale is not None
+                        else list(extra_scales or [1.0])[:2]
+                    )
+                    pos, score, hit_scale = _match_priority_scales_full_res(
+                        screen_gray,
+                        template_gray,
+                        full_conf=full_conf,
+                        offset_x=offset_x,
+                        offset_y=offset_y,
+                        priority_scales=priority_scales,
+                        sub_region=sub_region,
+                    )
+                    if score > best_scores[name]:
+                        best_scores[name] = score
+                    if pos is not None:
+                        return name, pos, score, hit_scale, last_size, best_scores
+                    # 已缓存倍率时不再退回 0.5x 全表扫；未缓存时继续兜底兼容非常规自定义缩放
+                    if cached_scale is not None:
+                        continue
+
                 target_small = screen_small
                 target_ox, target_oy = offset_x, offset_y
                 if sub_region is not None:
@@ -817,9 +980,10 @@ def wait_for_any_image(
                     offset_x=target_ox,
                     offset_y=target_oy,
                     cached_scale=cached_scale,
+                    extra_scales=extra_scales,
                 )
                 if pos is not None and opts.get("verify_full_res"):
-                    full_score = _verify_match_full_res(
+                    full_score, full_scale = _verify_match_full_res(
                         screen_gray,
                         template_gray,
                         pos,
@@ -828,7 +992,8 @@ def wait_for_any_image(
                         offset_y=offset_y,
                     )
                     full_conf = float(opts.get("full_res_confidence", tpl_conf))
-                    score = min(score, full_score)
+                    score = full_score
+                    hit_scale = full_scale
                     if full_score < full_conf:
                         pos = None
                 if score > best_scores[name]:
@@ -849,6 +1014,7 @@ def wait_for_image(
     region: tuple[int, int, int, int] | None = None,
     poll_interval: float = 0.04,
     cached_scale: float | None = None,
+    extra_scales: list[float] | None = None,
 ):
     deadline = time.monotonic() + timeout
     best_score = 0.0
@@ -861,6 +1027,7 @@ def wait_for_image(
             confidence=confidence,
             region=region,
             cached_scale=cached_scale,
+            extra_scales=extra_scales,
         )
         last_size = screen_size
         if score > best_score:

@@ -16,6 +16,7 @@ import pyautogui
 from core.config import AppConfig
 from core.paths import get_logs_dir, is_custom_template_active, resolve_template_path
 from core.vision import (
+    build_stage_scales,
     compute_card_slots,
     compute_class_bar_change,
     detect_gift_card_red_notice,
@@ -467,6 +468,10 @@ class AutoDustEngine:
             uncraftable_img = load_template(
                 resolve_template_path("uncraftable.png", cfg.language)
             )
+            disenchant_is_custom = is_custom_template_active("disenchant.png")
+            uncraftable_is_custom = is_custom_template_active("uncraftable.png")
+            confirm_is_custom = is_custom_template_active("confirm.png")
+            gift_card_is_custom = is_custom_template_active("gift_card.png")
 
             deck_warning_img = None
             deck_warning_wide_search = True
@@ -689,20 +694,38 @@ class AutoDustEngine:
                 reliable_click(card_x, card_y, button="right")
 
                 # 2. Wait for Disenchant button (or "无法制作" banner for fast skip) within localized ROIs
+                stage_h = layout["stage"].height
+                disenchant_extra_scales = build_stage_scales(
+                    stage_h, prefer_native=disenchant_is_custom
+                )
+                uncraftable_extra_scales = build_stage_scales(
+                    stage_h,
+                    prefer_native=uncraftable_is_custom,
+                    hint_scales=(
+                        [disenchant_scale]
+                        if (not disenchant_is_custom and not uncraftable_is_custom)
+                        else None
+                    ),
+                )
                 watch_templates: list[tuple[str, np.ndarray, float | None]] = [
                     ("disenchant", disenchant_img, disenchant_scale)
                 ]
                 watch_options: dict[str, dict] = {
-                    "disenchant": {"region": disenchant_region},
+                    "disenchant": {
+                        "region": disenchant_region,
+                        "extra_scales": disenchant_extra_scales,
+                    },
                 }
                 if uncraftable_img is not None:
                     watch_templates.append(("uncraftable", uncraftable_img, uncraftable_scale))
-                    # 宁可漏检走超时跳过，绝不误杀可分解卡：限定底部按钮区 + 粗匹配过滤 + 全分辨率高阈值核验
+                    # 宁可漏检走超时跳过，绝不误杀可分解卡：
+                    # 粗匹配放宽至 0.65 以兼容不同分辨率降采样量化误差，再通过局部全分辨率微调缩放 + 高阈值核验把关
                     watch_options["uncraftable"] = {
-                        "confidence": max(cfg.confidence + 0.03, 0.78),
-                        "full_res_confidence": max(cfg.confidence + 0.08, 0.82),
+                        "confidence": min(cfg.confidence, 0.65),
+                        "full_res_confidence": max(cfg.confidence + 0.05, 0.80),
                         "region": layout["uncraftable_region"],
                         "verify_full_res": True,
+                        "extra_scales": uncraftable_extra_scales,
                     }
 
                 hit_name, hit_pos, hit_score, hit_scale, _, best_scores = wait_for_any_image(
@@ -717,7 +740,9 @@ class AutoDustEngine:
                     break
 
                 if hit_name == "uncraftable":
-                    uncraftable_scale = hit_scale
+                    # 仅在高置信度清晰命中时锁定缓存缩放，避免偶发动画中间帧锁错倍率导致后续漏检
+                    if hit_score >= 0.84:
+                        uncraftable_scale = hit_scale
                     consecutive_misses = 0
                     self._stats.skipped += 1
                     self._emit_stats()
@@ -744,6 +769,7 @@ class AutoDustEngine:
                         confidence=cfg.confidence,
                         region=disenchant_region,
                         cached_scale=None,
+                        extra_scales=disenchant_extra_scales,
                     )
                     if fb_pos is not None:
                         disenchant_pos = fb_pos
@@ -752,6 +778,40 @@ class AutoDustEngine:
                         disenchant_scale = fb_scale
                 if self._stop_event.is_set():
                     break
+
+                if (
+                    disenchant_pos is None
+                    and uncraftable_img is not None
+                    and uncraftable_scale is not None
+                    and not self._stop_event.is_set()
+                ):
+                    # 若详情弹窗确已打开但缓存倍率未命中，执行单帧无缓存兜底以自动修复过期倍率
+                    cur_b = float(np.mean(grab_grayscale_array(class_bar_region)))
+                    if cur_b < before_click_brightness - 10.0:
+                        fb_uc_name, _, fb_uc_score, fb_uc_scale, _, _ = wait_for_any_image(
+                            [("uncraftable", uncraftable_img, None)],
+                            timeout=0.0,
+                            confidence=cfg.confidence,
+                            stop_event=self._stop_event,
+                            region=search_region,
+                            per_template_options={"uncraftable": watch_options["uncraftable"]},
+                        )
+                        if fb_uc_name == "uncraftable":
+                            uncraftable_scale = fb_uc_scale if fb_uc_score >= 0.84 else None
+                            consecutive_misses = 0
+                            self._stats.skipped += 1
+                            self._emit_stats()
+                            self._log(
+                                "info",
+                                f"[跳过] 第 {slot_idx + 1} 格无法分解（检测到「无法制作」，相似度 {fb_uc_score:.2f}）",
+                            )
+                            self._close_card_modal_safely(
+                                class_bar_region, before_click_brightness, settle_after=0.10
+                            )
+                            slot_idx += 1
+                            if self._stop_event.is_set():
+                                break
+                            continue
 
                 if disenchant_pos is None:
                     consecutive_misses += 1
@@ -793,6 +853,7 @@ class AutoDustEngine:
                     confidence=cfg.confidence,
                     region=disenchant_region,
                     cached_scale=disenchant_scale,
+                    extra_scales=disenchant_extra_scales,
                 )
                 if settled_pos is None and disenchant_scale is not None:
                     settled_pos, _, settled_scale, _ = find_image_center(
@@ -800,6 +861,7 @@ class AutoDustEngine:
                         confidence=cfg.confidence,
                         region=disenchant_region,
                         cached_scale=None,
+                        extra_scales=disenchant_extra_scales,
                     )
                 if settled_pos is not None:
                     disenchant_pos = settled_pos
@@ -808,7 +870,6 @@ class AutoDustEngine:
                     disenchant_scale = best_scale
 
                 # Read per-card +N dust value from the green bar below Disenchant button
-                stage_h = layout["stage"].height
                 card_dust = read_card_dust_value(
                     disenchant_pos, disenchant_img, disenchant_scale, stage_height=stage_h
                 )
@@ -821,14 +882,16 @@ class AutoDustEngine:
                         gift_skip_reason = "分解仅 +1 尘"
 
                     if gift_skip_reason is None and gift_card_img is not None:
-                        stage_scale = round(layout["stage"].height / 1440.0, 3)
+                        gift_extra_scales = build_stage_scales(
+                            stage_h, prefer_native=gift_card_is_custom
+                        )
                         gift_conf = min(cfg.confidence, 0.65)
                         gift_pos, gift_score, hit_gift_scale, _ = find_image_center(
                             gift_card_img,
                             confidence=gift_conf,
                             region=flavor_box_region,
                             cached_scale=gift_card_scale,
-                            extra_scales=[stage_scale],
+                            extra_scales=gift_extra_scales,
                         )
                         if gift_pos is None and gift_card_scale is not None:
                             gift_pos, gift_score, hit_gift_scale, _ = find_image_center(
@@ -836,7 +899,7 @@ class AutoDustEngine:
                                 confidence=gift_conf,
                                 region=flavor_box_region,
                                 cached_scale=None,
-                                extra_scales=[stage_scale],
+                                extra_scales=gift_extra_scales,
                             )
                         if gift_pos is not None:
                             gift_card_scale = hit_gift_scale
@@ -952,6 +1015,9 @@ class AutoDustEngine:
 
                     confirmed = False
                     confirm_failed = False
+                    confirm_extra_scales = build_stage_scales(
+                        stage_h, prefer_native=confirm_is_custom
+                    )
                     if confirm_img is not None:
                         confirm_pos, _, hit_confirm_scale, _ = wait_for_image(
                             confirm_img,
@@ -960,6 +1026,7 @@ class AutoDustEngine:
                             stop_event=self._stop_event,
                             region=confirm_dialog_region,
                             cached_scale=confirm_scale,
+                            extra_scales=confirm_extra_scales,
                         )
                         if self._stop_event.is_set():
                             break
@@ -1019,11 +1086,11 @@ class AutoDustEngine:
                                 if self._stop_event.is_set():
                                     break
 
-                                stage_scale = round(layout["stage"].height / 1440.0, 3)
                                 dw_conf = min(cfg.confidence, 0.72)
-                                dw_extra_scales = [
-                                    s for s in (confirm_scale, hit_confirm_scale, stage_scale) if s
-                                ]
+                                dw_extra_scales = build_stage_scales(
+                                    stage_h,
+                                    hint_scales=[confirm_scale, hit_confirm_scale],
+                                )
 
                                 dw_pos = None
                                 dw_score = 0.0
@@ -1140,6 +1207,7 @@ class AutoDustEngine:
                                         confidence=cfg.confidence,
                                         region=confirm_dialog_region,
                                         cached_scale=confirm_scale,
+                                        extra_scales=confirm_extra_scales,
                                     )
                                     if settled_confirm_pos is None and confirm_scale is not None:
                                         settled_confirm_pos, _, settled_confirm_scale, _ = find_image_center(
@@ -1147,6 +1215,7 @@ class AutoDustEngine:
                                             confidence=cfg.confidence,
                                             region=confirm_dialog_region,
                                             cached_scale=None,
+                                            extra_scales=confirm_extra_scales,
                                         )
                                 if settled_confirm_pos is not None:
                                     confirm_pos = settled_confirm_pos
@@ -1175,6 +1244,7 @@ class AutoDustEngine:
                                         confidence=cfg.confidence,
                                         region=confirm_dialog_region,
                                         cached_scale=None if attempt >= 1 else confirm_scale,
+                                        extra_scales=confirm_extra_scales,
                                     )
                                     if still_pos is None:
                                         confirmed = True
